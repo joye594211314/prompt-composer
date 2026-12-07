@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex, nofollow">
+<meta name="theme-color" content="#12181d">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="提示詞組合器">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>提示詞組合器</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon-192.png" type="image/png">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <button id="menuBtn" type="button" aria-label="開啟分類與組合" aria-expanded="false" aria-controls="side">☰</button>
+  <h1>提示詞組合器</h1>
+  <span id="syncDot" class="syncdot" hidden title=""></span>
+  <input id="search" type="search" placeholder="搜尋全部詞：中文、標籤、短句、備註" autocomplete="off" aria-label="搜尋">
+  <div class="hbtns">
+    <button id="openHist" type="button" title="最近 50 次複製的提示詞，點一下還原">歷史</button>
+    <button id="openComfy" type="button" title="ComfyUI 連線與工作流設定">ComfyUI</button>
+    <button id="openIo" type="button">匯出／匯入</button>
+  </div>
+</header>
+<div id="scrim" hidden></div>
+<aside id="side">
+  <section id="syncBox" aria-label="同步" hidden>
+    <span id="syncState" role="status"></span>
+    <button id="syncReload" type="button" title="放棄這台裝置尚未同步的變更，改用伺服器上的資料">從伺服器重新載入</button>
+  </section>
+  <nav id="cats" aria-label="分類"></nav>
+  <section id="combos" aria-label="常用組合">
+    <h2>常用組合</h2>
+    <form id="comboForm" autocomplete="off">
+      <input id="comboName" placeholder="組合名稱" aria-label="組合名稱">
+      <button id="comboSave" type="submit">儲存目前選擇</button>
+    </form>
+    <span id="comboMsg" role="status"></span>
+    <ul id="comboList"></ul>
+  </section>
+</aside>
+<main>
+  <div class="toolbar">
+    <div class="seg tgt" role="radiogroup" aria-label="點選的詞加入到"><label><input type="radio" name="target" value="pos" checked><span>正面</span></label><label><input type="radio" name="target" value="neg"><span>反向</span></label></div>
+    <span id="count">已選 0 項</span>
+    <div class="seg" role="radiogroup" aria-label="輸出格式"><label><input type="radio" name="mode" value="tag" checked><span>標籤</span></label><label><input type="radio" name="mode" value="phrase"><span>語句</span></label></div>
+    <span class="dice"><button id="dice" type="button" title="從勾選的分類各隨機選一個（鎖定的分類不變）">🎲 隨機</button><button id="diceCfg" type="button" title="隨機設定：要參與的分類、鎖定" aria-label="隨機設定">⚙</button></span>
+    <button id="undo" type="button" title="復原上一步（Ctrl+Z）" disabled>復原</button>
+    <button id="clear" type="button" title="同時清空正面與反向">全部清空</button>
+  </div>
+  <details id="trTool">
+    <summary>中文 → 英文</summary>
+    <div class="trrow">
+      <input id="trZh" placeholder="輸入任何中文，例如：坐在窗邊看書" aria-label="要翻譯的中文" enterkeyhint="go">
+      <button id="trGo" type="button">翻譯</button>
+    </div>
+    <div class="trrow">
+      <input id="trEn" placeholder="英文結果（可修改）" aria-label="英文結果" spellcheck="false">
+      <button id="trIns" type="button" title="把英文加到目前的正面或反向（依上方的選擇），放在最後">插入</button>
+      <button id="trSave" type="button" title="帶入下方表單，確認後存成目前分類的自訂詞">存成自訂詞</button>
+    </div>
+    <span id="trMsg" class="hint" role="status"></span> <a id="trLink" href="#" target="_blank" rel="noopener noreferrer" hidden>在 Google 翻譯開啟</a>
+  </details>
+  <section id="panel">
+    <div id="searchInfo" hidden><span id="searchCount"></span><button id="searchClear" type="button">清除搜尋</button></div>
+    <div id="orderBar" hidden><span id="touchHint" class="hint">長按標籤：看備註、編輯</span><button id="orderMode" type="button" aria-pressed="false" title="開啟後可拖曳標籤調整順序（手機用）">調整順序</button><button id="orderReset" type="button" title="把這個分類的標籤順序還原成預設">還原排序</button></div>
+    <div id="items"></div>
+    <form id="addForm" autocomplete="off">
+      <strong id="formTitle" class="formtitle">自行新增提示詞</strong>
+      <span class="zhrow"><input id="addZh" placeholder="中文"><button id="addTrans" type="button" title="把中文翻成英文，填入英文標籤與英文短句">翻譯</button></span>
+      <input id="addTag" placeholder="英文標籤">
+      <input id="addPhrase" placeholder="英文短句">
+      <input id="addNote" placeholder="備註（選填）">
+      <span id="loraFields" hidden><label class="chk"><input type="checkbox" id="addCharLora"> 這是角色 LoRA</label><label class="trig">觸發詞 <input id="addTrigger" placeholder="shun_jenny"></label></span>
+      <button id="addSubmit" type="submit">確定新增</button>
+      <button id="addCancel" type="button" hidden>取消編輯</button>
+      <button id="addRestore" type="button" hidden>還原內建</button>
+      <span id="addMsg" role="status"></span> <a id="addTrLink" href="#" target="_blank" rel="noopener noreferrer" hidden>在 Google 翻譯開啟</a>
+    </form>
+  </section>
+  <div id="hsplit" role="separator" aria-orientation="horizontal" aria-label="拖曳調整標籤區與提示詞卡片的高度（雙擊還原）" tabindex="0" title="上下拖曳調整高度，雙擊還原"></div>
+  <section id="result">
+    <div class="col pos">
+      <div class="colhead"><h2>正面提示詞</h2><span id="parseInfo" class="hint" role="status"></span><button id="sendComfy" type="button" title="把正面（與反向）提示詞送到 ComfyUI 佇列">送到 ComfyUI</button><button id="clearPos" type="button">清空正面</button></div>
+      <div id="selPos" class="sel" aria-label="正面已選"></div>
+      <div class="box en">
+        <div class="boxhead"><h2>英文</h2><button id="copyEn" type="button">複製</button></div>
+        <textarea id="outEn" rows="4" spellcheck="false" placeholder="可直接貼上或輸入提示詞（以逗號分隔），符合詞庫的標籤會自動亮起" aria-label="正面英文提示詞（可編輯、可貼上）"></textarea>
+        <div id="tokPos" class="tok" aria-live="polite"></div>
+      </div>
+      <div class="box zh">
+        <div class="boxhead"><h2>中文對照</h2><button id="copyZh" type="button">複製</button></div>
+        <textarea id="outZh" readonly rows="3"></textarea>
+      </div>
+    </div>
+    <div id="split" role="separator" aria-orientation="vertical" aria-label="拖曳調整正面與反向的寬度（雙擊還原）" tabindex="0" title="拖曳調整寬度，雙擊還原"></div>
+    <div class="col neg">
+      <div class="colhead"><h2>反向提示詞</h2><span id="parseNegInfo" class="hint" role="status"></span><button id="clearNeg" type="button">清空反向</button></div>
+      <div id="selNeg" class="sel" aria-label="反向已選"></div>
+      <div class="box en">
+        <div class="boxhead"><h2>英文</h2><button id="copyNegEn" type="button">複製</button></div>
+        <textarea id="outNegEn" rows="4" spellcheck="false" placeholder="可直接貼上或輸入反向提示詞（以逗號分隔），符合詞庫的標籤會自動亮起" aria-label="反向英文提示詞（可編輯、可貼上）"></textarea>
+        <div id="tokNeg" class="tok" aria-live="polite"></div>
+      </div>
+      <div class="box zh">
+        <div class="boxhead"><h2>中文對照</h2><button id="copyNegZh" type="button">複製</button></div>
+        <textarea id="outNegZh" readonly rows="3"></textarea>
+      </div>
+    </div>
+  </section>
+</main>
+<div id="mbar" role="toolbar" aria-label="快速操作">
+  <button id="mCopy" type="button">複製正面</button>
+  <button id="mCopyNeg" type="button">複製反向</button>
+  <button id="mComfy" type="button" hidden>送出</button>
+  <button id="mResult" type="button" title="捲到提示詞">↓ 結果</button>
+</div>
+<div id="toast" role="status" hidden></div>
+<dialog id="histDlg">
+  <form method="dialog" class="iohead"><h2>歷史紀錄</h2><button aria-label="關閉">✕</button></form>
+  <p class="hint">最近 50 次複製（或送到 ComfyUI）的提示詞。點一下就還原當時的選擇（可按「復原」退回）。有伺服器時會和其他裝置同步。</p>
+  <ul id="histList"></ul>
+  <div class="iorow"><button id="histClear" type="button">清空歷史</button></div>
+</dialog>
+<dialog id="randDlg">
+  <form method="dialog" class="iohead"><h2>隨機設定</h2><button aria-label="關閉">✕</button></form>
+  <p class="hint">勾選要參與隨機的分類；按 🔒 鎖定後，按「🎲 隨機」時這個分類保留目前的選擇。隨機只動「正面」。</p>
+  <ul id="randList"></ul>
+  <div class="iorow"><button id="randAll" type="button">全選</button><button id="randNone" type="button">全不選</button><button id="randDefault" type="button">還原預設</button></div>
+</dialog>
+<dialog id="comfyDlg">
+  <form method="dialog" class="iohead"><h2>ComfyUI 設定</h2><button aria-label="關閉">✕</button></form>
+  <p class="hint">在<strong>同一台電腦</strong>的瀏覽器使用：ComfyUI 啟動參數要加 <code>--enable-cors-header</code>。工作流請在 ComfyUI 用「Export (API)」匯出 API 格式。設定只存在這個瀏覽器。</p>
+  <label class="frow">ComfyUI 網址 <input id="cfUrl" placeholder="http://127.0.0.1:8188" spellcheck="false"></label>
+  <div class="iorow"><button id="cfFileBtn" type="button">選擇工作流檔（API 格式 .json）</button><input id="cfFile" type="file" accept=".json,application/json" hidden></div>
+  <textarea id="cfWf" rows="5" spellcheck="false" placeholder="或把工作流 API 格式 JSON 貼在這裡"></textarea>
+  <label class="frow">正面提示詞放到 <select id="cfPos"></select></label>
+  <label class="frow">反向提示詞放到 <select id="cfNeg"></select></label>
+  <label class="frow chk"><input type="checkbox" id="cfSeed" checked> 每次送出換隨機種子（seed）</label>
+  <div class="iorow"><button id="cfSave" type="button">儲存設定</button><button id="cfTest" type="button">測試連線</button></div>
+  <p id="cfMsg" role="status"></p>
+</dialog>
+<dialog id="ioDlg">
+  <form method="dialog" class="iohead"><h2>匯出與匯入</h2><button aria-label="關閉">✕</button></form>
+  <p class="hint">匯出：把自訂詞（含備註）、常用組合，以及內建詞的修改、預設主詞的修改、標籤排序存成一個 JSON 檔。匯入採合併：不會刪除或改動現有資料；分類、中文、標籤、短句都相同的詞會略過；同名但內容不同的組合會另存為「名稱 (2)」。也能匯入舊版 custom-tags.json。</p>
+  <div class="iorow">
+    <button id="ioExport" type="button">匯出成檔案</button>
+    <button id="ioImport" type="button">從檔案匯入</button>
+    <input id="ioFile" type="file" accept=".json,application/json" hidden>
+  </div>
+  <p class="hint">若檔案對話框無法使用：按「匯出成檔案」後，下方會出現文字，可複製保存；匯入時把文字貼在下方，再按「貼上匯入」。</p>
+  <textarea id="ioText" rows="7" spellcheck="false" placeholder="匯出的內容會顯示在這裡；匯入時請把 JSON 貼在這裡"></textarea>
+  <div class="iorow">
+    <button id="ioCopy" type="button">複製文字</button>
+    <button id="ioPaste" type="button">貼上匯入</button>
+  </div>
+  <p id="ioMsg" role="status"></p>
+</dialog>
+<script src="tags.data.js"></script>
+<script src="compose.js"></script>
+<script src="note.js"></script>
+<script src="features.js"></script>
+<script src="web.js"></script>
+<script>window.STATIC_SITE=true;</script>
+<script src="app.js"></script>
+</body>
+</html>
