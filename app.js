@@ -62,7 +62,7 @@ function setSync(state, note) {
   if (staticSite || state === 'local') {
     box.hidden = false;
     box.setAttribute('aria-label', '資料保存方式');
-    $('syncState').textContent = '每台裝置各自保存資料（存在這個瀏覽器），不會自動同步。要搬家或備份，請用右上「匯出／匯入」。';
+    $('syncState').textContent = '資料只存在這個瀏覽器。搬家請用「匯出／匯入」。';
     $('syncState').className = 'sync-local';
     $('syncReload').hidden = true;
     if (dot) { dot.hidden = true; dot.removeAttribute('title'); }
@@ -182,6 +182,31 @@ function saveLayout() {
 function applyLayout() {
   $('result').style.setProperty('--split', layout.split);
 }
+function syncHeadH() {
+  const h = document.querySelector('header');
+  if (h) document.documentElement.style.setProperty('--head-h', h.offsetHeight + 'px');
+}
+function fitArea(el, minRows, maxRows) {
+  if (!el) return;
+  const cs = getComputedStyle(el);
+  const lh = parseFloat(cs.lineHeight) || 21;
+  const pad = (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0)
+    + (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.borderBottomWidth) || 0);
+  el.style.height = 'auto';
+  const min = minRows * lh + pad;
+  const max = maxRows != null ? maxRows * lh + pad : Infinity;
+  const need = el.scrollHeight;
+  el.style.height = Math.min(max, Math.max(min, need)) + 'px';
+  el.style.overflowY = (maxRows != null && need > max + 1) ? 'auto' : 'hidden';
+}
+function fitOutputs() {
+  fitArea($('outEn'), 6);
+  fitArea($('outNegEn'), 6);
+  fitArea($('outZh'), $('outZh').value.trim() ? 3 : 2);
+  fitArea($('outNegZh'), $('outNegZh').value.trim() ? 3 : 2);
+  if ($('trZh')) fitArea($('trZh'), 3, 16);
+  if ($('trEn')) fitArea($('trEn'), 3, 16);
+}
 function wireLayout() {
   const sp = $('split'), res = $('result'), root = document.documentElement;
   const setCur = (cls, on) => root.classList.toggle(cls, on); // WebView2 常不理會元素的 cursor：直接強制整頁游標
@@ -214,7 +239,10 @@ function wireLayout() {
   };
   const clampR = (h) => Math.round(Math.min(rmax(), Math.max(RMIN(), h)));
   applyRH = () => {
-    if (!layout.vsplit) { res.classList.remove('sized'); res.style.removeProperty('--rh'); return; }
+    // 721px 以上改為頁面捲動、輸出框隨內容長高，不再套用固定卡片高度
+    if (window.matchMedia('(min-width:721px)').matches || !layout.vsplit) {
+      res.classList.remove('sized'); res.style.removeProperty('--rh'); return;
+    }
     res.classList.add('sized'); res.style.setProperty('--rh', clampR(layout.vsplit) + 'px');
   };
   const nudge = (h) => { res.classList.add('sized'); res.style.setProperty('--rh', clampR(h) + 'px'); };
@@ -237,7 +265,7 @@ function wireLayout() {
     layout.vsplit = clampR(res.offsetHeight + (e.key === 'ArrowUp' ? 24 : -24)); applyRH(); saveLayout();
   });
   hs.addEventListener('dblclick', () => { delete layout.vsplit; applyRH(); saveLayout(); }); // 還原預設
-  window.addEventListener('resize', applyRH);
+  window.addEventListener('resize', () => { syncHeadH(); applyRH(); fitOutputs(); });
 }
 
 const catById = (id) => data.categories.find((c) => c.id === id);
@@ -635,6 +663,7 @@ function renderResult(keepEn, keepNegEn) {
   $('outNegZh').value = F.composeZh(sel.neg, null);
   renderStrip('pos'); renderStrip('neg');
   updateTokens();
+  fitOutputs();
 }
 // CLIP token 估算：超過 75 警告，150、225 標出分段
 function renderTok(el, text) {
@@ -978,6 +1007,8 @@ function wire() {
   $('copyZh').onclick = (e) => copy('outZh', e.currentTarget, 'zh');
   $('copyNegEn').onclick = (e) => copy('outNegEn', e.currentTarget, 'neg');
   $('copyNegZh').onclick = (e) => copy('outNegZh', e.currentTarget);
+  const fitOnInput = (id) => { const el = $(id); if (el) el.addEventListener('input', fitOutputs); };
+  ['outEn','outNegEn','outZh','outNegZh','trZh','trEn'].forEach(fitOnInput);
   $('outEn').addEventListener('input', updateTokens);
   $('outNegEn').addEventListener('input', updateTokens);
   wireWeb();
@@ -1284,7 +1315,7 @@ function wireWeb() {
     if (r.ok) { $('trEn').value = r.phrase; $('trMsg').textContent = '可修改英文後按「插入」'; }
   };
   $('trGo').onclick = trGo;
-  $('trZh').addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); trGo(); } });
+  $('trZh').addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !e.isComposing) { e.preventDefault(); trGo(); } });
   $('trIns').onclick = () => {
     const en = $('trEn').value.trim();
     if (!en) { $('trMsg').textContent = '沒有英文可插入：先按「翻譯」或自己輸入'; return; }
@@ -1356,7 +1387,7 @@ try {
   layout = await loadLayout();
   applyLayout();
   loadRandCfg(); loadComfy();
-  wire(); wireLayout(); applyRH(); renderCats(); renderItems(); renderResult(); renderCombos(); updateUndo();
+  wire(); wireLayout(); syncHeadH(); applyRH(); renderCats(); renderItems(); renderResult(); renderCombos(); updateUndo(); fitOutputs();
   if (serverMode && isDirty()) queueSync(0);
   // PWA：網頁版（http/https）才註冊 service worker；exe 內嵌與 file:// 不用
   if (!bridge && 'serviceWorker' in navigator && window.isSecureContext && /^https?:$/.test(location.protocol)) {

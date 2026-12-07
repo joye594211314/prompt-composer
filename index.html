@@ -33,7 +33,10 @@
     <span id="syncState" role="status"></span>
     <button id="syncReload" type="button" title="放棄這台裝置尚未同步的變更，改用伺服器上的資料">從伺服器重新載入</button>
   </section>
-  <nav id="cats" aria-label="分類"></nav>
+  <details id="catBox" open>
+    <summary>分類</summary>
+    <nav id="cats" aria-label="分類"></nav>
+  </details>
   <section id="combos" aria-label="常用組合">
     <h2>常用組合</h2>
     <form id="comboForm" autocomplete="off">
@@ -56,11 +59,11 @@
   <details id="trTool">
     <summary>中文 → 英文</summary>
     <div class="trrow">
-      <input id="trZh" placeholder="輸入任何中文，例如：坐在窗邊看書" aria-label="要翻譯的中文" enterkeyhint="go">
+      <textarea id="trZh" rows="3" placeholder="輸入任何中文，例如：坐在窗邊看書" aria-label="要翻譯的中文" enterkeyhint="go"></textarea>
       <button id="trGo" type="button">翻譯</button>
     </div>
     <div class="trrow">
-      <input id="trEn" placeholder="英文結果（可修改）" aria-label="英文結果" spellcheck="false">
+      <textarea id="trEn" rows="3" placeholder="英文結果（可修改）" aria-label="英文結果" spellcheck="false"></textarea>
       <button id="trIns" type="button" title="把英文加到目前的正面或反向（依上方的選擇），放在最後">插入</button>
       <button id="trSave" type="button" title="帶入下方表單，確認後存成目前分類的自訂詞">存成自訂詞</button>
     </div>
@@ -86,30 +89,30 @@
   <div id="hsplit" role="separator" aria-orientation="horizontal" aria-label="拖曳調整標籤區與提示詞卡片的高度（雙擊還原）" tabindex="0" title="上下拖曳調整高度，雙擊還原"></div>
   <section id="result">
     <div class="col pos">
-      <div class="colhead"><h2>正面提示詞</h2><span id="parseInfo" class="hint" role="status"></span><button id="sendComfy" type="button" title="把正面（與反向）提示詞送到 ComfyUI 佇列">送到 ComfyUI</button><button id="clearPos" type="button">清空正面</button></div>
+      <div class="colhead"><h2>正面提示詞</h2><span id="parseInfo" class="hint" role="status"></span><button id="copyEn" type="button">複製英文</button><button id="copyZh" type="button">複製中文</button><button id="sendComfy" type="button" title="把正面（與反向）提示詞送到 ComfyUI 佇列">送到 ComfyUI</button><button id="clearPos" type="button">清空正面</button></div>
       <div id="selPos" class="sel" aria-label="正面已選"></div>
       <div class="box en">
-        <div class="boxhead"><h2>英文</h2><button id="copyEn" type="button">複製</button></div>
-        <textarea id="outEn" rows="4" spellcheck="false" placeholder="可直接貼上或輸入提示詞（以逗號分隔），符合詞庫的標籤會自動亮起" aria-label="正面英文提示詞（可編輯、可貼上）"></textarea>
+        <div class="boxlabel">英文</div>
+        <textarea id="outEn" rows="6" spellcheck="false" placeholder="可直接貼上或輸入提示詞（以逗號分隔），符合詞庫的標籤會自動亮起" aria-label="正面英文提示詞（可編輯、可貼上）"></textarea>
         <div id="tokPos" class="tok" aria-live="polite"></div>
       </div>
       <div class="box zh">
-        <div class="boxhead"><h2>中文對照</h2><button id="copyZh" type="button">複製</button></div>
-        <textarea id="outZh" readonly rows="3"></textarea>
+        <div class="boxlabel">中文對照</div>
+        <textarea id="outZh" readonly rows="2"></textarea>
       </div>
     </div>
     <div id="split" role="separator" aria-orientation="vertical" aria-label="拖曳調整正面與反向的寬度（雙擊還原）" tabindex="0" title="拖曳調整寬度，雙擊還原"></div>
     <div class="col neg">
-      <div class="colhead"><h2>反向提示詞</h2><span id="parseNegInfo" class="hint" role="status"></span><button id="clearNeg" type="button">清空反向</button></div>
+      <div class="colhead"><h2>反向提示詞</h2><span id="parseNegInfo" class="hint" role="status"></span><button id="copyNegEn" type="button">複製英文</button><button id="copyNegZh" type="button">複製中文</button><button id="clearNeg" type="button">清空反向</button></div>
       <div id="selNeg" class="sel" aria-label="反向已選"></div>
       <div class="box en">
-        <div class="boxhead"><h2>英文</h2><button id="copyNegEn" type="button">複製</button></div>
-        <textarea id="outNegEn" rows="4" spellcheck="false" placeholder="可直接貼上或輸入反向提示詞（以逗號分隔），符合詞庫的標籤會自動亮起" aria-label="反向英文提示詞（可編輯、可貼上）"></textarea>
+        <div class="boxlabel">英文</div>
+        <textarea id="outNegEn" rows="6" spellcheck="false" placeholder="可直接貼上或輸入反向提示詞（以逗號分隔），符合詞庫的標籤會自動亮起" aria-label="反向英文提示詞（可編輯、可貼上）"></textarea>
         <div id="tokNeg" class="tok" aria-live="polite"></div>
       </div>
       <div class="box zh">
-        <div class="boxhead"><h2>中文對照</h2><button id="copyNegZh" type="button">複製</button></div>
-        <textarea id="outNegZh" readonly rows="3"></textarea>
+        <div class="boxlabel">中文對照</div>
+        <textarea id="outNegZh" readonly rows="2"></textarea>
       </div>
     </div>
   </section>
