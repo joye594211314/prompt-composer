@@ -374,3 +374,6 @@ dialog code{background:var(--bg);padding:1px 5px;border-radius:4px;color:var(--j
  dialog .iorow button{min-height:42px;flex:1 1 auto}
  #tip{max-width:92vw}
 }
+
+#cfFetch{flex:1 1 100%;font-weight:700}
+#comfyDlg.dragover #cfWf,#cfWf.dragover{outline:2px dashed var(--jade);outline-offset:2px}

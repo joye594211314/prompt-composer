@@ -135,10 +135,13 @@
 </dialog>
 <dialog id="comfyDlg">
   <form method="dialog" class="iohead"><h2>ComfyUI 設定</h2><button aria-label="關閉">✕</button></form>
-  <p class="hint">在<strong>同一台電腦</strong>的瀏覽器使用：ComfyUI 啟動參數要加 <code>--enable-cors-header</code>。工作流請在 ComfyUI 用「Export (API)」匯出 API 格式。設定只存在這個瀏覽器。</p>
+  <p class="hint">在<strong>同一台電腦</strong>的瀏覽器使用：ComfyUI 啟動參數要加 <code>--enable-cors-header</code>（改完後請重新啟動）。設定只存在這個瀏覽器。</p>
   <label class="frow">ComfyUI 網址 <input id="cfUrl" placeholder="http://127.0.0.1:8188" spellcheck="false"></label>
-  <div class="iorow"><button id="cfFileBtn" type="button">選擇工作流檔（API 格式 .json）</button><input id="cfFile" type="file" accept=".json,application/json" hidden></div>
-  <textarea id="cfWf" rows="5" spellcheck="false" placeholder="或把工作流 API 格式 JSON 貼在這裡"></textarea>
+  <p class="hint">建議：先在 ComfyUI 把工作流<strong>跑一次</strong>（按「執行」／Queue），完成後按下面的按鈕。不必用「導出 (API)」。</p>
+  <div class="iorow"><button id="cfFetch" type="button">從 ComfyUI 抓最近一次執行的工作流</button></div>
+  <p class="hint">或選擇／拖放 ComfyUI「儲存／匯出」的一般 .json（不必是 API 格式），也可以貼上。</p>
+  <div class="iorow"><button id="cfFileBtn" type="button">選擇工作流檔（.json）</button><input id="cfFile" type="file" accept=".json,application/json" hidden></div>
+  <textarea id="cfWf" rows="5" spellcheck="false" placeholder="或把工作流 JSON 貼在這裡（一般格式或 API 格式都可以）"></textarea>
   <label class="frow">正面提示詞放到 <select id="cfPos"></select></label>
   <label class="frow">反向提示詞放到 <select id="cfNeg"></select></label>
   <label class="frow chk"><input type="checkbox" id="cfSeed" checked> 每次送出換隨機種子（seed）</label>

@@ -1128,12 +1128,67 @@ function fillComfySelects(wf, posSel, negSel) {
   $('cfNeg').value = negSel != null && (negSel === '' || d.nodes.some((n) => n.id === negSel)) ? negSel : (d.neg || '');
   return d;
 }
-function readWf(text) {
-  const r = W.parseWorkflow(text);
-  if (!r.ok) { cfDraft = null; $('cfPos').replaceChildren(); $('cfNeg').replaceChildren(); $('cfMsg').textContent = r.error; return; }
-  cfDraft = r.workflow;
+function applyApiWorkflow(wf, msg, shouldSave) {
+  cfDraft = wf;
+  $('cfWf').value = JSON.stringify(wf, null, 2);
   const d = fillComfySelects(cfDraft);
-  $('cfMsg').textContent = d.nodes.length ? `找到 ${d.nodes.length} 個文字節點，已自動選好正面／反向（可修改）` : '工作流裡沒有可放文字的節點';
+  const auto = d.nodes.length ? `找到 ${d.nodes.length} 個文字節點，已自動選好正面／反向（可修改）。` : '工作流裡沒有可放文字的節點。';
+  const text = (msg ? msg + ' ' : '') + auto;
+  $('cfMsg').textContent = text;
+  if (shouldSave && saveComfy()) $('cfMsg').textContent = text + ' 已儲存。';
+}
+let cfConvertTimer = null;
+async function ingestWorkflow(text, { save = false, fromFetch = false } = {}) {
+  const r = W.parseWorkflow(text);
+  if (r.ok) {
+    applyApiWorkflow(r.workflow, fromFetch ? '已從 ComfyUI 抓到最近一次執行的工作流。' : '', save || fromFetch);
+    return r;
+  }
+  if (r.ui) {
+    $('cfMsg').textContent = '偵測到一般工作流格式，正在向 ComfyUI 查詢節點定義並轉換…';
+    const c = await W.convertUiWorkflowFromServer(r.uiWorkflow, $('cfUrl').value);
+    if (!c.ok) { cfDraft = null; $('cfPos').replaceChildren(); $('cfNeg').replaceChildren(); $('cfMsg').textContent = c.error; return c; }
+    applyApiWorkflow(c.workflow, c.uncertain ? c.warning : '已把一般格式轉成 API 工作流。', save);
+    return c;
+  }
+  cfDraft = null; $('cfPos').replaceChildren(); $('cfNeg').replaceChildren();
+  $('cfMsg').textContent = r.error;
+  return r;
+}
+function readWf(text) {
+  clearTimeout(cfConvertTimer);
+  const r = W.parseWorkflow(text);
+  if (r.ok) { applyApiWorkflow(r.workflow, '', false); return; }
+  if (r.ui) {
+    $('cfMsg').textContent = '偵測到一般工作流格式，即將向 ComfyUI 查詢並轉換…';
+    cfConvertTimer = setTimeout(() => ingestWorkflow(text, { save: false }), 400);
+    return;
+  }
+  if (!String(text || '').trim()) {
+    cfDraft = null; $('cfPos').replaceChildren(); $('cfNeg').replaceChildren(); $('cfMsg').textContent = '';
+    return;
+  }
+  cfDraft = null; $('cfPos').replaceChildren(); $('cfNeg').replaceChildren();
+  $('cfMsg').textContent = r.error;
+}
+async function fetchLatestComfy() {
+  const url = W.normalizeComfyUrl($('cfUrl').value);
+  $('cfUrl').value = url;
+  $('cfMsg').textContent = '正在從 ComfyUI 抓最近一次執行的工作流…（請先在 ComfyUI 把工作流跑一次）';
+  $('cfFetch').disabled = true;
+  try {
+    const r = await W.fetchLatestWorkflow(url);
+    if (!r.ok) { $('cfMsg').textContent = r.error; return; }
+    applyApiWorkflow(r.workflow, '已從 ComfyUI 抓到最近一次執行的工作流。', true);
+  } finally { $('cfFetch').disabled = false; }
+}
+async function loadComfyFile(file) {
+  if (!file) return;
+  try {
+    const t = F.decodeBytes(new Uint8Array(await file.arrayBuffer()));
+    $('cfWf').value = t;
+    await ingestWorkflow(t, { save: false });
+  } catch { $('cfMsg').textContent = '讀取檔案失敗'; }
 }
 function openComfy() {
   $('cfUrl').value = comfy.url || 'http://127.0.0.1:8188';
@@ -1145,7 +1200,7 @@ function openComfy() {
   $('comfyDlg').showModal();
 }
 function saveComfy() {
-  if (!cfDraft) { $('cfMsg').textContent = '請先選擇或貼上工作流（API 格式）'; return false; }
+  if (!cfDraft) { $('cfMsg').textContent = '請先抓取、選擇或貼上工作流'; return false; }
   const d = W.detectPromptNodes(cfDraft);
   const inputOf = (id) => { const n = d.nodes.find((x) => x.id === id); return n ? (n.inputs.includes('text') ? 'text' : n.inputs[0]) : 'text'; };
   const pos = $('cfPos').value, neg = $('cfNeg').value;
@@ -1252,14 +1307,20 @@ function wireWeb() {
   // ComfyUI
   $('openComfy').onclick = openComfy;
   $('sendComfy').onclick = (e) => sendComfy(e.currentTarget);
+  $('cfFetch').onclick = fetchLatestComfy;
   $('cfWf').addEventListener('input', () => readWf($('cfWf').value));
   $('cfFileBtn').onclick = () => $('cfFile').click();
   $('cfFile').onchange = async (e) => {
     const f = e.target.files[0]; e.target.value = '';
-    if (!f) return;
-    try { const t = F.decodeBytes(new Uint8Array(await f.arrayBuffer())); $('cfWf').value = t; readWf(t); }
-    catch { $('cfMsg').textContent = '讀取檔案失敗'; }
+    await loadComfyFile(f);
   };
+  const eat = (e) => { e.preventDefault(); };
+  ['dragenter', 'dragover'].forEach((ev) => { $('comfyDlg').addEventListener(ev, eat); $('cfWf').addEventListener(ev, eat); });
+  $('comfyDlg').addEventListener('drop', async (e) => {
+    e.preventDefault();
+    const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+    if (f) await loadComfyFile(f);
+  });
   $('cfSave').onclick = () => { if (saveComfy()) setTimeout(() => $('comfyDlg').close(), 500); };
   $('cfTest').onclick = async () => {
     const url = W.normalizeComfyUrl($('cfUrl').value);

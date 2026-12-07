@@ -158,7 +158,10 @@ function normalizeComfyUrl(u) {
   if (!/^https?:\/\//i.test(s)) s = 'http://' + s;
   return s.replace(/\/+$/, '');
 }
-// 解析工作流（必須是「API 格式」：{ "3": {class_type, inputs}, ... }）。
+// 解析工作流：API 格式 { "3": {class_type, inputs}, ... }；一般存檔（nodes + links）回 ui:true，交給 convertUiWorkflow。
+function isUiWorkflow(j) {
+  return isObj(j) && Array.isArray(j.nodes);
+}
 function parseWorkflow(text) {
   var j;
   if (isObj(text)) j = text;
@@ -167,9 +170,11 @@ function parseWorkflow(text) {
     if (!t) return { ok: false, error: '請貼上或選擇工作流 JSON' };
     try { j = JSON.parse(t); } catch (e) { return { ok: false, error: '不是有效的 JSON' }; }
   }
-  if (isObj(j) && isObj(j.prompt) && !j.class_type) j = j.prompt; // 也接受 {prompt:{...}}
+  if (isUiWorkflow(j)) {
+    return { ok: false, ui: true, uiWorkflow: j, error: '這是 ComfyUI 一般存檔格式。請按「從 ComfyUI 抓最近一次執行的工作流」，或讓本程式轉換（需連到 ComfyUI）。' };
+  }
+  if (isObj(j) && isObj(j.prompt) && !j.class_type && !Array.isArray(j.prompt)) j = j.prompt; // 也接受 {prompt:{...}}
   if (!isObj(j)) return { ok: false, error: '格式不符：最外層必須是物件' };
-  if (Array.isArray(j.nodes) && Array.isArray(j.links)) return { ok: false, error: '這是 ComfyUI 一般存檔格式。請在 ComfyUI 用「Export (API)／匯出（API）」另存 API 格式後再貼上' };
   var ids = Object.keys(j).filter(function (k) { return isObj(j[k]) && typeof j[k].class_type === 'string'; });
   if (!ids.length) return { ok: false, error: '找不到任何節點（需要 API 格式，每個節點有 class_type）' };
   return { ok: true, workflow: j };
@@ -188,12 +193,23 @@ function textNodes(wf) {
 function detectPromptNodes(wf) {
   var nodes = textNodes(wf), clip = nodes.filter(function (n) { return n.clip; });
   var pos = null, neg = null;
+  var adopt = function (id) {
+    id = String(id);
+    if (nodes.some(function (n) { return n.id === id; })) return id;
+    var t = wf[id];
+    if (!isObj(t)) return id;
+    var ins = isObj(t.inputs) ? Object.keys(t.inputs).filter(function (x) { return typeof t.inputs[x] === 'string'; }) : [];
+    if (!ins.length) ins = ['text'];
+    var title = t._meta && typeof t._meta.title === 'string' ? t._meta.title : '';
+    nodes.push({ id: id, classType: t.class_type || '', title: title, inputs: ins, clip: /CLIPTextEncode/i.test(t.class_type || '') });
+    return id;
+  };
   Object.keys(wf).forEach(function (k) {
     var n = wf[k];
     if (!isObj(n) || !isObj(n.inputs)) return;
     var p = n.inputs.positive, q = n.inputs.negative;
-    if (!pos && Array.isArray(p) && clip.some(function (c) { return c.id === String(p[0]); })) pos = String(p[0]);
-    if (!neg && Array.isArray(q) && clip.some(function (c) { return c.id === String(q[0]); })) neg = String(q[0]);
+    if (!pos && Array.isArray(p) && p[0] != null) pos = adopt(p[0]);
+    if (!neg && Array.isArray(q) && q[0] != null) neg = adopt(q[0]);
   });
   if (!pos && clip.length) pos = clip[0].id;
   if (!neg) { var other = clip.filter(function (c) { return c.id !== pos; }); if (other.length) neg = other[0].id; }
@@ -204,6 +220,265 @@ function detectPromptNodes(wf) {
   };
   return { nodes: nodes, pos: pos, posInput: pos ? inputOf(pos) : 'text', neg: neg, negInput: neg ? inputOf(neg) : 'text' };
 }
+
+// 從 /history 找出最新一筆，並取出 API 格式的 prompt 圖（history 裡 prompt[2]）。
+function historyScore(entry) {
+  var t = 0, num = 0;
+  if (isObj(entry) && isObj(entry.status)) {
+    if (typeof entry.status.timestamp === 'number') t = entry.status.timestamp;
+    var msgs = entry.status.messages;
+    if (Array.isArray(msgs)) {
+      for (var i = 0; i < msgs.length; i++) {
+        var m = msgs[i];
+        if (Array.isArray(m) && isObj(m[1]) && typeof m[1].timestamp === 'number' && m[1].timestamp > t) t = m[1].timestamp;
+      }
+    }
+  }
+  if (isObj(entry) && Array.isArray(entry.prompt) && typeof entry.prompt[0] === 'number') num = entry.prompt[0];
+  return t || num;
+}
+function graphFromHistoryEntry(entry) {
+  if (!isObj(entry)) return null;
+  if (Array.isArray(entry.prompt) && isObj(entry.prompt[2])) return entry.prompt[2];
+  if (isObj(entry.prompt) && !Array.isArray(entry.prompt)) return entry.prompt; // 少數實作直接放圖
+  return null;
+}
+function latestHistoryGraph(hist) {
+  if (!isObj(hist) || Array.isArray(hist)) return null;
+  var ids = Object.keys(hist), best = null, bestScore = -Infinity, found = false;
+  for (var i = 0; i < ids.length; i++) {
+    var e = hist[ids[i]];
+    var g = graphFromHistoryEntry(e);
+    if (!g) continue;
+    found = true;
+    var sc = historyScore(e);
+    if (sc >= bestScore) { bestScore = sc; best = g; }
+  }
+  return found ? best : null;
+}
+function comfyCorsError() {
+  return '連不到 ComfyUI。請確認已在這台電腦啟動 ComfyUI，且啟動參數有 --enable-cors-header，改完後重新啟動。網址預設 http://127.0.0.1:8188。';
+}
+function comfyEmptyHistoryError() {
+  return 'ComfyUI 還沒有執行紀錄。請先在 ComfyUI 把這個工作流跑一次（按「執行」／Queue），完成後再回來按「從 ComfyUI 抓最近一次執行的工作流」。';
+}
+function comfyGetJson(url, f) {
+  var fx = f || (typeof fetch === 'function' ? fetch.bind(root) : null);
+  if (!fx) return Promise.resolve({ error: 'cors' });
+  return Promise.resolve().then(function () {
+    return fx(url, { cache: 'no-store' });
+  }).then(function (res) {
+    return res.json().then(function (j) { return { ok: res.ok, status: res.status, data: j }; }, function () { return { ok: false, status: res.status }; });
+  }, function () { return { error: 'cors' }; });
+}
+// GET {url}/history?max_items=1，失敗或沒有資料再改抓 /history，取最新一筆的 API 工作流。
+function fetchLatestWorkflow(url, f) {
+  var base = normalizeComfyUrl(url);
+  var take = function (hist) { return latestHistoryGraph(hist); };
+  return comfyGetJson(base + '/history?max_items=1', f).then(function (r) {
+    if (r.error) return { ok: false, error: comfyCorsError(), code: 'cors' };
+    var g = r.ok ? take(r.data) : null;
+    if (g) return { ok: true, workflow: g, via: 'max_items' };
+    return comfyGetJson(base + '/history', f).then(function (r2) {
+      if (r2.error) return { ok: false, error: comfyCorsError(), code: 'cors' };
+      if (!r2.ok) return { ok: false, error: r2.status === 0 ? comfyCorsError() : 'ComfyUI 回應錯誤（' + r2.status + '）', code: 'http' };
+      var g2 = take(r2.data);
+      if (!g2) return { ok: false, error: comfyEmptyHistoryError(), code: 'empty' };
+      return { ok: true, workflow: g2, via: 'history' };
+    });
+  });
+}
+
+// ───────── 一般存檔（nodes + links）→ API 格式 ─────────
+var UI_SKIP = { Note: 1, MarkdownNote: 1 };
+var UI_VIRTUAL = { Note: 1, MarkdownNote: 1, Reroute: 1, PrimitiveNode: 1 };
+var UI_CONTROL = { fixed: 1, increment: 1, decrement: 1, randomize: 1 };
+var MODE_MUTE = 2, MODE_BYPASS = 4;
+function isWidgetSpec(spec) {
+  if (spec == null) return false;
+  var typ = Array.isArray(spec) ? spec[0] : spec;
+  if (typ === 'INT' || typ === 'FLOAT' || typ === 'STRING' || typ === 'BOOLEAN' || typ === 'COMBO') return true;
+  if (Array.isArray(typ)) return true; // 下拉選單
+  return false;
+}
+function specOpts(spec) {
+  if (!Array.isArray(spec)) return {};
+  for (var i = 1; i < spec.length; i++) if (isObj(spec[i])) return spec[i];
+  return {};
+}
+function hasControlAfter(name, spec) {
+  if (specOpts(spec).control_after_generate) return true;
+  return name === 'seed' || name === 'noise_seed';
+}
+function infoInputList(info) {
+  var list = [], inp = (info && info.input) || {}, order = (info && info.input_order) || {};
+  ['required', 'optional'].forEach(function (sec) {
+    var bag = inp[sec] || {};
+    var names = Array.isArray(order[sec]) ? order[sec] : Object.keys(bag);
+    names.forEach(function (name) {
+      if (Object.prototype.hasOwnProperty.call(bag, name)) list.push({ name: name, spec: bag[name], section: sec });
+    });
+  });
+  return list;
+}
+function parseLinkItem(item) {
+  if (Array.isArray(item) && item.length >= 5) {
+    return { id: item[0], from: item[1], fromSlot: item[2], to: item[3], toSlot: item[4], type: item[5] };
+  }
+  if (isObj(item) && item.origin_id != null && item.target_id != null) {
+    return { id: item.id, from: item.origin_id, fromSlot: item.origin_slot, to: item.target_id, toSlot: item.target_slot, type: item.type };
+  }
+  return null;
+}
+function primitiveValue(node) {
+  var v = node.widgets_values;
+  if (Array.isArray(v)) {
+    if (!v.length) return undefined;
+    // Primitive 的 seed 也可能是 [數字, "randomize"]
+    return v[0];
+  }
+  if (isObj(v)) {
+    if (v.value != null) return v.value;
+    var keys = Object.keys(v);
+    return keys.length ? v[keys[0]] : undefined;
+  }
+  return v;
+}
+function convertUiWorkflow(ui, objectInfo) {
+  if (!isUiWorkflow(ui)) return { ok: false, error: '不是 ComfyUI 一般存檔格式' };
+  var infoMap = isObj(objectInfo) ? objectInfo : {};
+  var nodes = {};
+  (ui.nodes || []).forEach(function (n) { if (n && n.id != null) nodes[n.id] = n; });
+  var linksById = {}, linksTo = {};
+  function addLink(L) {
+    if (!L) return;
+    linksById[L.id] = L;
+    var k = String(L.to) + ':' + String(L.toSlot);
+    linksTo[k] = L;
+    if (L.to != null) {
+      if (!linksTo['to:' + L.to]) linksTo['to:' + L.to] = [];
+      linksTo['to:' + L.to].push(L);
+    }
+  }
+  (ui.links || []).forEach(function (item) { addLink(parseLinkItem(item)); });
+  Object.keys(nodes).forEach(function (id) {
+    var n = nodes[id], ins = n.inputs || [];
+    for (var i = 0; i < ins.length; i++) {
+      var inp = ins[i];
+      if (!inp || inp.link == null) continue;
+      var L = linksById[inp.link];
+      if (!L) addLink({ id: inp.link, from: null, fromSlot: 0, to: n.id, toSlot: i, type: inp.type });
+    }
+  });
+  function inputLink(node, slot, inputName) {
+    var ins = node.inputs || [];
+    var inp = (typeof slot === 'number' && ins[slot]) || null;
+    if (!inp && inputName) {
+      for (var i = 0; i < ins.length; i++) if (ins[i] && ins[i].name === inputName) { inp = ins[i]; slot = i; break; }
+    }
+    if (inp && inp.link != null && linksById[inp.link]) return linksById[inp.link];
+    if (typeof slot === 'number') {
+      var L = linksTo[String(node.id) + ':' + String(slot)];
+      if (L) return L;
+    }
+    var all = linksTo['to:' + node.id] || [];
+    if (inputName) {
+      for (var j = 0; j < ins.length; j++) if (ins[j] && ins[j].name === inputName) {
+        for (var k = 0; k < all.length; k++) if (all[k].toSlot === j) return all[k];
+      }
+    }
+    return all[0] || null;
+  }
+  var uncertain = false, warnings = [];
+  function resolveOrigin(fromId, fromSlot, depth, seen) {
+    seen = seen || {};
+    if (depth > 32) { uncertain = true; return null; }
+    var key = String(fromId) + ':' + String(fromSlot);
+    if (seen[key]) { uncertain = true; return null; }
+    seen[key] = true;
+    var node = nodes[fromId] != null ? nodes[fromId] : nodes[String(fromId)];
+    if (!node) { uncertain = true; return null; }
+    var typ = node.type || '';
+    var mode = typeof node.mode === 'number' ? node.mode : 0;
+    if (typ === 'Reroute' || mode === MODE_BYPASS) {
+      var L = inputLink(node, 0);
+      if (!L || L.from == null) { uncertain = true; return null; }
+      return resolveOrigin(L.from, L.fromSlot, depth + 1, seen);
+    }
+    if (typ === 'PrimitiveNode') return { value: primitiveValue(node) };
+    if (mode === MODE_MUTE || typ === 'Note' || typ === 'MarkdownNote') return null;
+    return { id: String(node.id), slot: fromSlot };
+  }
+  var out = {};
+  Object.keys(nodes).forEach(function (key) {
+    var node = nodes[key];
+    var typ = node.type || '';
+    var mode = typeof node.mode === 'number' ? node.mode : 0;
+    if (UI_SKIP[typ] || typ === 'Reroute' || typ === 'PrimitiveNode') return;
+    if (mode === MODE_MUTE || mode === MODE_BYPASS) return;
+    var info = infoMap[typ];
+    if (!info) {
+      uncertain = true;
+      warnings.push(typ);
+    }
+    var inputs = {};
+    var list = info ? infoInputList(info) : [];
+    var widgetList = list.filter(function (x) { return isWidgetSpec(x.spec); });
+    var linkedNames = {};
+    (node.inputs || []).forEach(function (inp) {
+      if (inp && inp.name && inp.link != null) linkedNames[inp.name] = true;
+    });
+    var vals = node.widgets_values;
+    if (isObj(vals) && !Array.isArray(vals)) {
+      Object.keys(vals).forEach(function (k) { inputs[k] = vals[k]; });
+    } else if (Array.isArray(vals)) {
+      var vi = 0;
+      if (widgetList.length) {
+        widgetList.forEach(function (w) {
+          if (linkedNames[w.name]) return; // 已改成連線輸入，不會出現在 widgets_values
+          if (vi >= vals.length) return;
+          inputs[w.name] = vals[vi++];
+          if (hasControlAfter(w.name, w.spec) && vi < vals.length && typeof vals[vi] === 'string' && UI_CONTROL[vals[vi]]) vi++;
+        });
+        if (vi < vals.length) uncertain = true;
+      }
+    }
+    // 連線覆寫同名輸入（含接到 Primitive 的改成內聯值）
+    var ins = node.inputs || [];
+    for (var i = 0; i < ins.length; i++) {
+      var inp = ins[i];
+      var name = inp && inp.name;
+      if (!name || (inp && inp.widget && inp.link == null)) continue;
+      var L = inputLink(node, i, name);
+      if (!L || L.from == null) continue;
+      var origin = resolveOrigin(L.from, L.fromSlot, 0);
+      if (!origin) continue;
+      if (Object.prototype.hasOwnProperty.call(origin, 'value')) inputs[name] = origin.value;
+      else inputs[name] = [origin.id, origin.slot];
+    }
+    // 沒有 object_info 時，仍把已連線的輸入放進去
+    var apiNode = { class_type: typ, inputs: inputs };
+    var title = typeof node.title === 'string' && node.title ? node.title : '';
+    if (title) apiNode._meta = { title: title };
+    out[String(node.id)] = apiNode;
+  });
+  if (!Object.keys(out).length) return { ok: false, error: '轉換後沒有可用的節點。請改用「從 ComfyUI 抓最近一次執行的工作流」。', uncertain: true };
+  var result = { ok: true, workflow: out };
+  if (uncertain) {
+    result.uncertain = true;
+    result.warning = '這個一般格式工作流有些節點轉換得不確定' + (warnings.length ? '（' + warnings.slice(0, 6).join('、') + '）' : '') + '。若送到 ComfyUI 失敗，請先在 ComfyUI 跑一次，再按「從 ComfyUI 抓最近一次執行的工作流」。';
+  }
+  return result;
+}
+function convertUiWorkflowFromServer(ui, url, f) {
+  var base = normalizeComfyUrl(url);
+  return comfyGetJson(base + '/object_info', f).then(function (r) {
+    if (r.error) return { ok: false, error: comfyCorsError() + ' 轉換一般格式需要讀取 /object_info。也可以改用「從 ComfyUI 抓最近一次執行的工作流」（請先跑一次）。', code: 'cors' };
+    if (!r.ok || !isObj(r.data)) return { ok: false, error: '無法向 ComfyUI 取得節點定義（/object_info）。請確認網址與 --enable-cors-header，或改用「從 ComfyUI 抓最近一次執行的工作流」。', code: 'http' };
+    return convertUiWorkflow(ui, r.data);
+  });
+}
+
 // 產生 POST /prompt 的內容（不改動原工作流）。cfg: {posNode,posInput,negNode,negInput,randomSeed}
 function buildComfyPayload(wf, cfg, pos, neg, clientId, rng) {
   var w = JSON.parse(JSON.stringify(wf));
@@ -280,7 +555,9 @@ var api = {
   stripSyntax: stripSyntax, clipTokens: clipTokens, tokenInfo: tokenInfo,
   RANDOM_DEFAULT: RANDOM_DEFAULT, cleanRandomCfg: cleanRandomCfg, randomize: randomize,
   HISTORY_MAX: HISTORY_MAX, cleanHistory: cleanHistory, pushHistory: pushHistory, fmtTime: fmtTime,
-  normalizeComfyUrl: normalizeComfyUrl, parseWorkflow: parseWorkflow, textNodes: textNodes, detectPromptNodes: detectPromptNodes,
+  normalizeComfyUrl: normalizeComfyUrl, parseWorkflow: parseWorkflow, isUiWorkflow: isUiWorkflow, textNodes: textNodes, detectPromptNodes: detectPromptNodes,
+  historyScore: historyScore, graphFromHistoryEntry: graphFromHistoryEntry, latestHistoryGraph: latestHistoryGraph,
+  fetchLatestWorkflow: fetchLatestWorkflow, convertUiWorkflow: convertUiWorkflow, convertUiWorkflowFromServer: convertUiWorkflowFromServer,
   buildComfyPayload: buildComfyPayload, comfyError: comfyError, sendToComfy: sendToComfy,
   MAX_BYTES: MAX_BYTES, validateStore: validateStore, syncLabel: syncLabel
 };
