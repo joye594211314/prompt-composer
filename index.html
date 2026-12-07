@@ -138,8 +138,9 @@
 </dialog>
 <dialog id="comfyDlg">
   <form method="dialog" class="iohead"><h2>ComfyUI 設定</h2><button aria-label="關閉">✕</button></form>
-  <p class="hint">在<strong>同一台電腦</strong>的瀏覽器使用：ComfyUI 啟動參數要加 <code>--enable-cors-header</code>（改完後請重新啟動）。設定只存在這個瀏覽器。</p>
+  <p class="hint" id="cfHint"></p>
   <label class="frow">ComfyUI 網址 <input id="cfUrl" placeholder="http://127.0.0.1:8188" spellcheck="false"></label>
+  <p class="hint" id="cfProbeRow"><a id="cfProbe" href="http://127.0.0.1:8188/system_stats" target="_blank" rel="noopener noreferrer">在新分頁開啟 http://127.0.0.1:8188/system_stats</a>　看得到一串文字，就表示 ComfyUI 有在執行。</p>
   <p class="hint">建議：先在 ComfyUI 把工作流<strong>跑一次</strong>（按「執行」／Queue），完成後按下面的按鈕。不必用「導出 (API)」。</p>
   <div class="iorow"><button id="cfFetch" type="button">從 ComfyUI 抓最近一次執行的工作流</button></div>
   <p class="hint">或選擇／拖放 ComfyUI「儲存／匯出」的一般 .json（不必是 API 格式），也可以貼上。</p>

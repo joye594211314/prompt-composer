@@ -256,8 +256,9 @@ function latestHistoryGraph(hist) {
   }
   return found ? best : null;
 }
-function comfyCorsError() {
-  return '連不到 ComfyUI。請確認已在這台電腦啟動 ComfyUI，且啟動參數有 --enable-cors-header，改完後重新啟動。網址預設 http://127.0.0.1:8188。';
+function comfyCorsError(f) {
+  if (f && f.exe) return '連不到 ComfyUI。請確認 ComfyUI 已啟動，網址與連接埠正確（預設 http://127.0.0.1:8188）。桌面版由程式代為連線，不需要任何 CORS 參數。';
+  return '連不到 ComfyUI。可能是 ComfyUI 沒有啟動、啟動參數缺少 --enable-cors-header（改完要重新啟動），或瀏覽器擋住了區域網路存取。按「測試連線」會告訴你是哪一種。';
 }
 function comfyEmptyHistoryError() {
   return 'ComfyUI 還沒有執行紀錄。請先在 ComfyUI 把這個工作流跑一次（按「執行」／Queue），完成後再回來按「從 ComfyUI 抓最近一次執行的工作流」。';
@@ -276,12 +277,12 @@ function fetchLatestWorkflow(url, f) {
   var base = normalizeComfyUrl(url);
   var take = function (hist) { return latestHistoryGraph(hist); };
   return comfyGetJson(base + '/history?max_items=1', f).then(function (r) {
-    if (r.error) return { ok: false, error: comfyCorsError(), code: 'cors' };
+    if (r.error) return { ok: false, error: comfyCorsError(f), code: 'cors' };
     var g = r.ok ? take(r.data) : null;
     if (g) return { ok: true, workflow: g, via: 'max_items' };
     return comfyGetJson(base + '/history', f).then(function (r2) {
-      if (r2.error) return { ok: false, error: comfyCorsError(), code: 'cors' };
-      if (!r2.ok) return { ok: false, error: r2.status === 0 ? comfyCorsError() : 'ComfyUI 回應錯誤（' + r2.status + '）', code: 'http' };
+      if (r2.error) return { ok: false, error: comfyCorsError(f), code: 'cors' };
+      if (!r2.ok) return { ok: false, error: r2.status === 0 ? comfyCorsError(f) : 'ComfyUI 回應錯誤（' + r2.status + '）', code: 'http' };
       var g2 = take(r2.data);
       if (!g2) return { ok: false, error: comfyEmptyHistoryError(), code: 'empty' };
       return { ok: true, workflow: g2, via: 'history' };
@@ -473,7 +474,7 @@ function convertUiWorkflow(ui, objectInfo) {
 function convertUiWorkflowFromServer(ui, url, f) {
   var base = normalizeComfyUrl(url);
   return comfyGetJson(base + '/object_info', f).then(function (r) {
-    if (r.error) return { ok: false, error: comfyCorsError() + ' 轉換一般格式需要讀取 /object_info。也可以改用「從 ComfyUI 抓最近一次執行的工作流」（請先跑一次）。', code: 'cors' };
+    if (r.error) return { ok: false, error: comfyCorsError(f) + ' 轉換一般格式需要讀取 /object_info。也可以改用「從 ComfyUI 抓最近一次執行的工作流」（請先跑一次）。', code: 'cors' };
     if (!r.ok || !isObj(r.data)) return { ok: false, error: '無法向 ComfyUI 取得節點定義（/object_info）。請確認網址與 --enable-cors-header，或改用「從 ComfyUI 抓最近一次執行的工作流」。', code: 'http' };
     return convertUiWorkflow(ui, r.data);
   });
@@ -524,7 +525,87 @@ function sendToComfy(url, body, f) {
       return { ok: false, error: comfyError(res.status, j) };
     });
   }, function () {
-    return { ok: false, error: '連不到 ComfyUI。請確認已在這台電腦啟動 ComfyUI，且啟動參數有 --enable-cors-header；網址預設 http://127.0.0.1:8188' };
+    return { ok: false, error: comfyCorsError(f), code: 'cors' };
+  });
+}
+
+// ───────── 連線診斷：分辨「ComfyUI 沒開」「缺 CORS」「瀏覽器擋區域網路存取」─────────
+function isLoopbackHost(h) {
+  h = String(h || '').toLowerCase().replace(/^\[|\]$/g, '');
+  return h === 'localhost' || /\.localhost$/.test(h) || h === '::1' || /^127\./.test(h);
+}
+function isPrivateHost(h) {
+  h = String(h || '').toLowerCase();
+  return /^10\./.test(h) || /^192\.168\./.test(h) || /^172\.(1[6-9]|2\d|3[01])\./.test(h) || /^169\.254\./.test(h) || /\.local$/.test(h);
+}
+function hostOf(base) { var m = /^https?:\/\/(\[[^\]]+\]|[^\/:?#]+)/i.exec(base); return m ? m[1] : ''; }
+// Chrome 142+/Edge 143+：公開網站連到本機要有「區域網路存取」權限。權限名稱依版本不同。
+function lnaPermNames(base) {
+  var h = hostOf(base);
+  if (isLoopbackHost(h)) return ['loopback-network', 'local-network-access'];
+  if (isPrivateHost(h)) return ['local-network', 'local-network-access'];
+  return [];
+}
+// 只有「公開的 https 網頁」連到本機／區網才受限；本機網頁（http://127.0.0.1、localhost、file://）不受影響，回傳 'n/a'。
+function pageIsPublicHttps() {
+  var loc = root.location;
+  if (!loc || loc.protocol !== 'https:') return false;
+  var h = String(loc.hostname || '');
+  return !(isLoopbackHost(h) || isPrivateHost(h));
+}
+function browserLnaState(base) {
+  var names = lnaPermNames(base);
+  var nav = root.navigator;
+  if (!pageIsPublicHttps()) return Promise.resolve('n/a');
+  if (!names.length || !nav || !nav.permissions || !nav.permissions.query) return Promise.resolve(null);
+  var i = 0;
+  var next = function () {
+    if (i >= names.length) return Promise.resolve(null);
+    var n = names[i++];
+    return nav.permissions.query({ name: n }).then(function (st) { return st && st.state; }, next);
+  };
+  return next();
+}
+var LNA_HOW = 'Chrome：按網址列最左邊的圖示 →「網站設定」→ 把「區域網路存取權」（新版叫「裝置上的應用程式」）改成「允許」；Edge：按網址列最左邊的圖示 →「此網站的權限」→ 把「區域網路存取」（或「裝置上的應用程式」）改成「允許」。改完請重新整理本頁，再按一次。也可以改用桌面版 exe（由程式代為連線，免設定）。';
+// opts: { fetch, exe, perm(base) → Promise<'granted'|'prompt'|'denied'|null> }
+// 回傳 { ok, kind, message, short, version? }；kind: ok / http / down / cors / lna-denied / lna-prompt / unknown
+function diagnoseComfy(url, opts) {
+  opts = opts || {};
+  var base = normalizeComfyUrl(url);
+  var f = opts.fetch || (typeof fetch === 'function' ? fetch.bind(root) : null);
+  var exe = !!(opts.exe || (f && f.exe));
+  var perm = opts.perm || browserLnaState;
+  var stats = base + '/system_stats';
+  if (!f) return Promise.resolve({ ok: false, kind: 'unknown', message: '這個環境無法連線。', short: '這個環境無法連線' });
+  return comfyGetJson(stats, f).then(function (r) {
+    if (!r.error) {
+      if (r.ok) {
+        var v = r.data && r.data.system && r.data.system.comfyui_version;
+        return { ok: true, kind: 'ok', version: v || '', message: '連線成功：ComfyUI ' + (v || ''), short: '連線成功' };
+      }
+      return { ok: false, kind: 'http', message: 'ComfyUI 有回應但狀態是 ' + r.status + '。請確認網址是 ComfyUI 的位址（例如 ' + base + '）。', short: 'ComfyUI 回應 ' + r.status };
+    }
+    if (exe) {
+      return { ok: false, kind: 'down', message: '連不到 ComfyUI：它可能沒有啟動，或網址／連接埠不對。請先啟動 ComfyUI，確認網址是 ' + base + '。桌面版由程式代為連線，不需要 --enable-cors-header。', short: '連不到 ComfyUI（沒啟動或網址不對）' };
+    }
+    // 網頁版：先看 ComfyUI 是不是活著（no-cors 的 GET 只要連得到就會成功，只是讀不到內容）。
+    return Promise.resolve().then(function () { return f(stats, { mode: 'no-cors', cache: 'no-store' }); }).then(function () { return true; }, function () { return false; }).then(function (reachable) {
+      if (reachable) {
+        return { ok: false, kind: 'cors', message: 'ComfyUI 有在執行，但瀏覽器不讓這個網頁讀取它的回應：ComfyUI 沒有送出 CORS 許可。請確認啟動參數有加 --enable-cors-header（繪世啟動器：其他設定 → 自訂參數），存檔後把 ComfyUI「完全關閉再重新啟動」。不想設定的話，改用桌面版 exe 即可。', short: 'ComfyUI 有在執行，但缺 CORS 許可：請加 --enable-cors-header 並重啟，或改用桌面版' };
+      }
+      return Promise.resolve().then(function () { return perm(base); }).then(function (st) { return st || null; }, function () { return null; }).then(function (st) {
+        if (st === 'denied') {
+          return { ok: false, kind: 'lna-denied', message: '瀏覽器擋住了這個網頁連到你電腦上的 ComfyUI（區域網路存取被封鎖）。' + LNA_HOW, short: '瀏覽器封鎖了區域網路存取：到網站設定改成「允許」，或改用桌面版' };
+        }
+        if (st === 'prompt') {
+          return { ok: false, kind: 'lna-prompt', message: '連不到 ComfyUI。瀏覽器可能需要你的許可：請再按一次，並在跳出的「尋找區域網路上的任何裝置並連線」視窗按「允許」。如果沒有跳出視窗，請確認 ComfyUI 已啟動（可點下方連結確認），或改用桌面版 exe。', short: '請在瀏覽器跳出的視窗按「允許」，或確認 ComfyUI 已啟動' };
+        }
+        if (st === 'granted' || st === 'n/a') {
+          return { ok: false, kind: 'down', message: '連不到 ComfyUI：它可能沒有啟動，或網址／連接埠不對。請先啟動 ComfyUI，並點下方連結確認能看到一串文字。', short: '連不到 ComfyUI（沒啟動或網址不對）' };
+        }
+        return { ok: false, kind: 'unknown', message: '連不到 ComfyUI。可能原因：(1) ComfyUI 沒有啟動或網址不對（點下方連結確認）；(2) 瀏覽器擋住了區域網路存取。' + LNA_HOW, short: '連不到 ComfyUI：確認已啟動，並到網站設定允許區域網路存取，或改用桌面版' };
+      });
+    });
   });
 }
 
@@ -559,6 +640,7 @@ var api = {
   historyScore: historyScore, graphFromHistoryEntry: graphFromHistoryEntry, latestHistoryGraph: latestHistoryGraph,
   fetchLatestWorkflow: fetchLatestWorkflow, convertUiWorkflow: convertUiWorkflow, convertUiWorkflowFromServer: convertUiWorkflowFromServer,
   buildComfyPayload: buildComfyPayload, comfyError: comfyError, sendToComfy: sendToComfy,
+  diagnoseComfy: diagnoseComfy, lnaPermNames: lnaPermNames, comfyCorsError: comfyCorsError,
   MAX_BYTES: MAX_BYTES, validateStore: validateStore, syncLabel: syncLabel
 };
 if (typeof module !== 'undefined' && module.exports) module.exports = api;

@@ -1148,6 +1148,39 @@ function loadComfy() {
   if (!comfy || typeof comfy !== 'object') comfy = { url: 'http://127.0.0.1:8188', randomSeed: true };
   $('mComfy').hidden = !comfy.wf;
 }
+// 桌面版（exe）：ComfyUI 的請求交給本程式的本機代理轉送，不受 CORS／區域網路權限限制。
+const comfyViaExe = !!(window.desktop && window.desktop.comfyToken);
+const comfyFx = comfyViaExe ? (() => {
+  const fx = (u, o = {}) => fetch('__comfy?u=' + encodeURIComponent(u), {
+    method: o.method || 'GET', body: o.body, cache: 'no-store', signal: o.signal,
+    headers: Object.assign({ 'X-PC-Token': window.desktop.comfyToken }, o.headers || {}),
+  }).then((r) => {
+    if (r.status === 502 && r.headers.get('X-PC-Proxy-Error')) throw new TypeError('ComfyUI unreachable');
+    return r;
+  });
+  fx.exe = true;
+  return fx;
+})() : undefined;
+const comfyDiag = (url) => W.diagnoseComfy(url, { fetch: comfyFx, exe: comfyViaExe });
+// 網路層失敗時，用診斷結果取代籠統的「連不到」
+async function comfyNetMsg(url, r, long = true) {
+  if (!r || r.code !== 'cors') return r && r.error;
+  const d = await comfyDiag(url);
+  if (d.ok) return r.error;
+  return long ? d.message : d.short;
+}
+const CF_HINT_WEB = '在跑 ComfyUI 的<strong>同一台電腦</strong>開啟本頁。需要兩件事：① ComfyUI 啟動參數加 <code>--enable-cors-header</code>，並重新啟動；② 第一次連線時，Chrome／Edge 會問「尋找區域網路上的任何裝置並連線」，請按「允許」（被封鎖時，到網站設定的「區域網路存取權」改成允許）。不想設定這些，請改用<strong>桌面版 exe</strong>：由程式代為連線，什麼都不用設。設定只存在這個瀏覽器。';
+const CF_HINT_EXE = '桌面版由程式本身代為連線 ComfyUI：<strong>不需要</strong> <code>--enable-cors-header</code>，也沒有瀏覽器的區域網路權限問題。只要 ComfyUI 已啟動、網址正確（預設 http://127.0.0.1:8188）即可。設定存在程式資料裡。';
+const CF_PLACEHOLDER = '（先按上方「從 ComfyUI 抓最近一次執行的工作流」或載入工作流）';
+function emptyComfySelects() {
+  const o = () => { const e = document.createElement('option'); e.value = ''; e.textContent = CF_PLACEHOLDER; return e; };
+  $('cfPos').replaceChildren(o()); $('cfNeg').replaceChildren(o());
+}
+function updateProbeLink() {
+  const base = W.normalizeComfyUrl($('cfUrl').value || 'http://127.0.0.1:8188');
+  $('cfProbe').href = base + '/system_stats';
+  $('cfProbe').textContent = `在新分頁開啟 ${base}/system_stats`;
+}
 let cfDraft = null; // 對話框中尚未儲存的工作流
 function fillComfySelects(wf, posSel, negSel) {
   const d = W.detectPromptNodes(wf);
@@ -1177,12 +1210,12 @@ async function ingestWorkflow(text, { save = false, fromFetch = false } = {}) {
   }
   if (r.ui) {
     $('cfMsg').textContent = '偵測到一般工作流格式，正在向 ComfyUI 查詢節點定義並轉換…';
-    const c = await W.convertUiWorkflowFromServer(r.uiWorkflow, $('cfUrl').value);
-    if (!c.ok) { cfDraft = null; $('cfPos').replaceChildren(); $('cfNeg').replaceChildren(); $('cfMsg').textContent = c.error; return c; }
+    const c = await W.convertUiWorkflowFromServer(r.uiWorkflow, $('cfUrl').value, comfyFx);
+    if (!c.ok) { cfDraft = null; emptyComfySelects(); $('cfMsg').textContent = c.code === 'cors' ? (await comfyNetMsg($('cfUrl').value, c)) + ' 轉換一般格式需要讀取 /object_info；也可以改按「從 ComfyUI 抓最近一次執行的工作流」。' : c.error; return c; }
     applyApiWorkflow(c.workflow, c.uncertain ? c.warning : '已把一般格式轉成 API 工作流。', save);
     return c;
   }
-  cfDraft = null; $('cfPos').replaceChildren(); $('cfNeg').replaceChildren();
+  cfDraft = null; emptyComfySelects();
   $('cfMsg').textContent = r.error;
   return r;
 }
@@ -1196,10 +1229,10 @@ function readWf(text) {
     return;
   }
   if (!String(text || '').trim()) {
-    cfDraft = null; $('cfPos').replaceChildren(); $('cfNeg').replaceChildren(); $('cfMsg').textContent = '';
+    cfDraft = null; emptyComfySelects(); $('cfMsg').textContent = '';
     return;
   }
-  cfDraft = null; $('cfPos').replaceChildren(); $('cfNeg').replaceChildren();
+  cfDraft = null; emptyComfySelects();
   $('cfMsg').textContent = r.error;
 }
 async function fetchLatestComfy() {
@@ -1208,8 +1241,8 @@ async function fetchLatestComfy() {
   $('cfMsg').textContent = '正在從 ComfyUI 抓最近一次執行的工作流…（請先在 ComfyUI 把工作流跑一次）';
   $('cfFetch').disabled = true;
   try {
-    const r = await W.fetchLatestWorkflow(url);
-    if (!r.ok) { $('cfMsg').textContent = r.error; return; }
+    const r = await W.fetchLatestWorkflow(url, comfyFx);
+    if (!r.ok) { $('cfMsg').textContent = await comfyNetMsg(url, r); return; }
     applyApiWorkflow(r.workflow, '已從 ComfyUI 抓到最近一次執行的工作流。', true);
   } finally { $('cfFetch').disabled = false; }
 }
@@ -1226,8 +1259,11 @@ function openComfy() {
   $('cfSeed').checked = comfy.randomSeed !== false;
   cfDraft = comfy.wf || null;
   $('cfWf').value = cfDraft ? JSON.stringify(cfDraft) : '';
-  if (cfDraft) fillComfySelects(cfDraft, comfy.posNode, comfy.negNode || ''); else { $('cfPos').replaceChildren(); $('cfNeg').replaceChildren(); }
-  $('cfMsg').textContent = location.protocol === 'https:' ? '提示：手機上的 127.0.0.1 是手機自己，要在跑 ComfyUI 的那台電腦開這個網頁才能送出。' : '';
+  if (cfDraft) fillComfySelects(cfDraft, comfy.posNode, comfy.negNode || ''); else { emptyComfySelects(); }
+  $('cfHint').innerHTML = comfyViaExe ? CF_HINT_EXE : CF_HINT_WEB;
+  $('cfProbeRow').hidden = comfyViaExe;
+  updateProbeLink();
+  $('cfMsg').textContent = !comfyViaExe && location.protocol === 'https:' ? '提示：手機上的 127.0.0.1 是手機自己，要在跑 ComfyUI 的那台電腦開這個網頁才能送出。' : '';
   $('comfyDlg').showModal();
 }
 function saveComfy() {
@@ -1249,7 +1285,8 @@ async function sendComfy(btn) {
   if (!p.ok) { toast(p.error); return; }
   const old = btn.dataset.label || btn.textContent;
   btn.dataset.label = old; btn.disabled = true; btn.textContent = '送出中…';
-  const r = await W.sendToComfy(comfy.url, p.body);
+  const r = await W.sendToComfy(comfy.url, p.body, comfyFx);
+  if (!r.ok && r.code === 'cors') r.error = await comfyNetMsg(comfy.url, r, false);
   btn.disabled = false; btn.textContent = old;
   if (r.ok) { recordHistory('comfy'); toast(`已送到 ComfyUI（佇列 #${r.number != null ? r.number : r.promptId}）`); }
   else toast(r.error);
@@ -1355,13 +1392,13 @@ function wireWeb() {
   $('cfSave').onclick = () => { if (saveComfy()) setTimeout(() => $('comfyDlg').close(), 500); };
   $('cfTest').onclick = async () => {
     const url = W.normalizeComfyUrl($('cfUrl').value);
-    $('cfMsg').textContent = '連線中…';
-    try {
-      const r = await fetch(url + '/system_stats', { cache: 'no-store' });
-      const j = await r.json();
-      $('cfMsg').textContent = r.ok ? `連線成功：ComfyUI ${(j.system && j.system.comfyui_version) || ''}` : `ComfyUI 回應 ${r.status}`;
-    } catch { $('cfMsg').textContent = '連不到 ComfyUI：請確認已啟動、網址正確，且啟動參數有 --enable-cors-header。'; }
+    $('cfUrl').value = url; updateProbeLink();
+    $('cfMsg').textContent = '連線中…（瀏覽器若跳出「尋找區域網路上的任何裝置並連線」，請按「允許」）';
+    $('cfTest').disabled = true;
+    try { $('cfMsg').textContent = (await comfyDiag(url)).message; } finally { $('cfTest').disabled = false; }
   };
+  $('cfUrl').addEventListener('input', updateProbeLink);
+  new MutationObserver(() => { if ($('cfMsg').textContent) $('cfMsg').scrollIntoView({ block: 'nearest' }); }).observe($('cfMsg'), { childList: true, characterData: true, subtree: true });
   coarse.addEventListener && coarse.addEventListener('change', () => renderItems());
 }
 
