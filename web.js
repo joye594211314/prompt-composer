@@ -595,7 +595,7 @@ function diagnoseComfy(url, opts) {
       }
       return Promise.resolve().then(function () { return perm(base); }).then(function (st) { return st || null; }, function () { return null; }).then(function (st) {
         if (st === 'denied') {
-          return { ok: false, kind: 'lna-denied', message: '瀏覽器擋住了這個網頁連到你電腦上的 ComfyUI（區域網路存取被封鎖）。' + LNA_HOW, short: '瀏覽器封鎖了區域網路存取：到網站設定改成「允許」，或改用桌面版' };
+          return { ok: false, kind: 'lna-denied', message: '連不到 ComfyUI。你的瀏覽器目前把這個網頁的「區域網路存取」設成封鎖，會讓網頁無法連到你電腦上的 ComfyUI。' + LNA_HOW + ' 另外也請確認 ComfyUI 已經啟動（點下方連結，看得到一串文字才算啟動）。', short: '瀏覽器封鎖了區域網路存取：到網站設定改成「允許」，或改用桌面版' };
         }
         if (st === 'prompt') {
           return { ok: false, kind: 'lna-prompt', message: '連不到 ComfyUI。瀏覽器可能需要你的許可：請再按一次，並在跳出的「尋找區域網路上的任何裝置並連線」視窗按「允許」。如果沒有跳出視窗，請確認 ComfyUI 已啟動（可點下方連結確認），或改用桌面版 exe。', short: '請在瀏覽器跳出的視窗按「允許」，或確認 ComfyUI 已啟動' };
