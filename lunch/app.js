@@ -8,7 +8,7 @@
   var $sheet = document.getElementById('sheet');
 
 
-  var APP_BUILD = '20261209-2130';
+  var APP_BUILD = '20261209-2144';
   var pickerPending_ = false;
 
   /* ---------------- 除錯紀錄（給 iPhone 拍照問題用） ---------------- */
@@ -31,7 +31,26 @@
     if (!f) return '（沒有檔案）';
     return (f.name || '?') + ' type=' + (f.type || '?') + ' size=' + Math.round((f.size || 0) / 1024) + 'KB';
   }
+  var DEBUG_ON = /[?&]debug=1/.test(location.search + location.hash);
+  try { if (sessionStorage.getItem('lunch_debug_on') === '1') DEBUG_ON = true; } catch (e) {}
+  // 網址不好加 ?debug=1 時：連續點 5 下頁面底部的「版本」標籤，可以打開／關閉除錯面板
+  var verTapCount_ = 0, verTapAt_ = 0;
+  document.addEventListener('click', function (ev) {
+    var v = ev.target.closest && ev.target.closest('.ver');
+    if (!v) return;
+    var now = Date.now();
+    verTapCount_ = (now - verTapAt_ < 1500) ? verTapCount_ + 1 : 1;
+    verTapAt_ = now;
+    if (verTapCount_ >= 5) {
+      verTapCount_ = 0;
+      DEBUG_ON = !DEBUG_ON;
+      try { sessionStorage.setItem('lunch_debug_on', DEBUG_ON ? '1' : '0'); } catch (e) {}
+      dbg_('除錯面板 ' + (DEBUG_ON ? '打開' : '關閉'));
+      render();
+    }
+  });
   function debugPanelHtml_() {
+    if (!DEBUG_ON) return '';
     return '<details class="dbg" open><summary>🐞 除錯紀錄（拍照沒反應時請截這塊）</summary>' +
       '<div class="row" style="margin:6px 0"><button class="btn sm" data-act="dbgCopy">複製紀錄</button>' +
       '<button class="btn sm" data-act="dbgClear">清除</button></div>' +
