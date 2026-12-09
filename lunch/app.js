@@ -8,7 +8,7 @@
   var $sheet = document.getElementById('sheet');
 
 
-  var APP_BUILD = '20261209-2144';
+  var APP_BUILD = '20261209-2159';
   var pickerPending_ = false;
 
   /* ---------------- 除錯紀錄（給 iPhone 拍照問題用） ---------------- */
@@ -79,7 +79,7 @@
   }, true);
 
   var S = {
-    user: null, isAdmin: false, menu: null, myOrder: null,
+    user: null, isAdmin: false, menu: null, myOrder: null, menuList: [],
     cart: [], dirty: false, saving: false,
     tab: 'order', adminView: 'publish',
     draft: null, photo: null, extracting: false, extractStart: 0, publishing: false, published: null,
@@ -102,7 +102,7 @@
     clearTimeout(toastTimer);
     toastTimer = setTimeout(function () { t.classList.add('hidden'); }, ms || 2200);
   }
-  function liffUrl() { return 'https://liff.line.me/' + (CFG.LIFF_ID || ''); }
+  function liffUrl(menuId) { return 'https://liff.line.me/' + (CFG.LIFF_ID || '') + (menuId ? '?menu=' + encodeURIComponent(menuId) : ''); }
   function copyText(text) {
     function fallback() {
       var ta = document.createElement('textarea');
@@ -127,6 +127,10 @@
   /* ---------------- API ---------------- */
   function api(action, data) {
     if (MOCK) return window.MockApi.call(action, data);
+    if (liffReady) return liffReady.then(function () { return apiNow_(action, data); });
+    return apiNow_(action, data);
+  }
+  function apiNow_(action, data) {
     var body = Object.assign({ action: action, accessToken: window.liff.getAccessToken() }, data || {});
     // 用 text/plain 送 POST：瀏覽器不會先送 OPTIONS 預檢，Apps Script 才不會有 CORS 問題。
     // Apps Script 會回 302 轉址到 googleusercontent.com，fetch 預設會自動跟過去。
@@ -151,25 +155,52 @@
       '<button class="btn primary" onclick="location.reload()">重新整理</button></div>';
   }
 
-  function init() {
-    var p;
-    if (MOCK) {
-      p = Promise.resolve();
-      var f = document.createElement('div'); f.className = 'mockflag'; f.textContent = '模擬模式';
-      document.body.appendChild(f);
-    } else {
-      if (!CFG.LIFF_ID || !CFG.API_URL) return fatal('config.js 裡的 LIFF_ID 或 API_URL 還沒填。請看 SETUP.md 第 8 步。');
-      p = loadScript('https://static.line-scdn.net/liff/edge/2/sdk.js').then(function () {
-        return window.liff.init({ liffId: CFG.LIFF_ID });
-      }).then(function () {
-        if (!window.liff.isLoggedIn()) { window.liff.login({ redirectUri: location.href }); throw 'redirect'; }
-      });
+  /* 啟動流程（越快畫出畫面越好）：
+   * 1. 先用上次存在手機裡的資料（localStorage）馬上畫出畫面，標示「更新中」
+   * 2. 同時：載入 LINE SDK → liff.init；也先送一個 ping 叫醒後端
+   * 3. 登入好之後只呼叫一次 bootstrap（菜單、我的訂單、收款方式；管理員再加菜單清單、店家、群組）
+   * 4. 拿到新資料就重畫，並存回手機
+   */
+  var BOOT_KEY = 'lunch_boot_v1';
+  var liffReady = null; // 登入好的 Promise；api() 會先等它
+  var bootT0 = Date.now();
+  function saveBootCache_(r) {
+    try { localStorage.setItem(BOOT_KEY, JSON.stringify({ t: Date.now(), r: r })); }
+    catch (e) {
+      // 太大（收款圖片）就不存圖片
+      try { var r2 = Object.assign({}, r); delete r2.payMethods; localStorage.setItem(BOOT_KEY, JSON.stringify({ t: Date.now(), r: r2 })); } catch (e2) {}
     }
-    p.then(function () { return api('getMenu'); }).then(function (r) {
-      S.user = r.user; S.isAdmin = r.isAdmin;
-      setMenu(r.menu, r.myOrder);
-      renderMe();
-      if (S.isAdmin) document.getElementById('tabs').classList.remove('hidden');
+  }
+  function loadBootCache_() {
+    try {
+      var c = JSON.parse(localStorage.getItem(BOOT_KEY) || 'null');
+      if (!c || !c.r || Date.now() - c.t > 3 * 86400e3) return null;
+      // 快取裡的「開放中」可能已經過時，用現在時間重算
+      (c.r.menus || []).forEach(function (x) { if (x.menu) x.menu.open = menuIsOpen_(x.menu, Date.now()); });
+      return c.r;
+    } catch (e) { return null; }
+  }
+  function applyBoot_(r, fromCache) {
+    S.user = r.user; S.isAdmin = r.isAdmin;
+    S.stale = !!fromCache;
+    applyMenuList_(r, deepMenuId_());
+    if (r.payMethods) S.payMethods = r.payMethods;
+    if (r.admin) {
+      S.menus = r.admin.menus || [];
+      S.stores = r.admin.stores || [];
+      S.groups = r.admin.groups || [];
+      if (!S.sumMenuId && S.menus[0]) S.sumMenuId = (S.menus.filter(function (m) { return m.open; })[0] || S.menus[0]).menuId;
+      if (!fromCache) S.adminLoadedAt = Date.now();
+    }
+    renderMe();
+    if (S.isAdmin) document.getElementById('tabs').classList.remove('hidden');
+  }
+  function init() {
+    var cached = loadBootCache_();
+    var first = true;
+    function firstView_() {
+      if (!first) return;
+      first = false;
       var v = params.get('view') || '';
       if (S.isAdmin && v.indexOf('admin') === 0) {
         S.tab = 'admin';
@@ -178,10 +209,45 @@
         enterAdmin();
       }
       if (params.get('demo') === 'cart' && S.menu) demoCart();
+    }
+    if (cached) {
+      applyBoot_(cached, true);
+      firstView_();
       render();
-      if (S.myOrder) loadPayMethods();
+      dbg_('用手機裡的資料先畫面（' + (Date.now() - bootT0) + 'ms）');
+    }
+    if (MOCK) {
+      liffReady = Promise.resolve();
+      var f = document.createElement('div'); f.className = 'mockflag'; f.textContent = '模擬模式';
+      document.body.appendChild(f);
+    } else {
+      if (!CFG.LIFF_ID || !CFG.API_URL) return fatal('config.js 裡的 LIFF_ID 或 API_URL 還沒填。請看 SETUP.md 第 8 步。');
+      // 叫醒後端（不用登入、不等結果），和載入 LINE SDK 同時進行
+      try { fetch(CFG.API_URL, { method: 'POST', redirect: 'follow', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: '{"action":"ping"}' }).catch(function () {}); } catch (e) {}
+      liffReady = (window.liff && window.liff.init ? Promise.resolve() : loadScript('https://static.line-scdn.net/liff/edge/2/sdk.js')).then(function () {
+        return window.liff.init({ liffId: CFG.LIFF_ID });
+      }).then(function () {
+        if (!window.liff.isLoggedIn()) { window.liff.login({ redirectUri: location.href }); throw 'redirect'; }
+        dbg_('LINE 登入好了（' + (Date.now() - bootT0) + 'ms）');
+      });
+    }
+    liffReady.then(function () {
+      return api('bootstrap', { menuId: deepMenuId_() }).catch(function (e) {
+        // 後端還是舊版（沒有 bootstrap）→ 用舊的 getMenu
+        if (/未知的動作/.test(e.message)) return api('getMenu', { menuId: deepMenuId_() });
+        throw e;
+      });
+    }).then(function (r) {
+      dbg_('後端資料到了（' + (Date.now() - bootT0) + 'ms）');
+      syncMenuEntry_();
+      applyBoot_(r, false);
+      saveBootCache_(r);
+      firstView_();
+      render();
+      if (S.myOrder && !r.payMethods) loadPayMethods();
     }).catch(function (e) {
       if (e === 'redirect') return;
+      if (cached) { S.stale = false; S.staleError = (e && e.message) || String(e); render(); toast('更新失敗：' + S.staleError, 5000); return; }
       fatal(e && e.message ? e.message : String(e));
     });
   }
@@ -190,6 +256,65 @@
     var u = S.user || {};
     document.getElementById('me').innerHTML =
       (u.picture ? '<img src="' + esc(u.picture) + '" alt="">' : '') + '<span>' + esc(u.name || '') + '</span>';
+  }
+
+  /* ----- 好幾份菜單同時開放（例如便當＋飲料） ----- */
+  /** 分享連結指定的菜單：?menu=xxx（LIFF 也可能放在 liff.state 裡） */
+  function deepMenuId_() {
+    var q = new URLSearchParams(location.search);
+    var id = q.get('menu') || '';
+    if (!id && q.get('liff.state')) {
+      try { id = new URLSearchParams(q.get('liff.state').replace(/^[^?]*\?/, '')).get('menu') || ''; } catch (e) {}
+    }
+    return /^[\w-]{1,40}$/.test(id) ? id : '';
+  }
+  var LAST_MENU_KEY = 'lunch_last_menu';
+  /** 後端回傳的菜單清單（舊版後端只有 menu/myOrder，也能用） */
+  function applyMenuList_(r, wantId) {
+    var list = r.menus || (r.menu ? [{ menu: r.menu, myOrder: r.myOrder }] : []);
+    S.menuList = list;
+    var cur = S.menu ? S.menu.menuId : '';
+    var last = '';
+    try { last = localStorage.getItem(LAST_MENU_KEY) || ''; } catch (e) {}
+    var has = function (id) { return id && list.some(function (x) { return x.menu.menuId === id; }); };
+    var pickId = has(wantId) ? wantId : has(cur) ? cur : has(last) ? last :
+      ((list.filter(function (x) { return x.menu.open; })[0] || list[0] || { menu: {} }).menu.menuId);
+    var e = list.filter(function (x) { return x.menu.menuId === pickId; })[0];
+    if (e) setMenu(e.menu, e.myOrder); else setMenu(null, null);
+  }
+  /** 目前這份菜單的「我的訂單」寫回清單，切換時才不會遺失 */
+  function syncMenuEntry_() {
+    if (!S.menu) return;
+    S.menuList.forEach(function (x) { if (x.menu.menuId === S.menu.menuId) x.myOrder = S.myOrder; });
+  }
+  function switchMenu_(id) {
+    syncMenuEntry_();
+    var e = S.menuList.filter(function (x) { return x.menu.menuId === id; })[0];
+    if (!e) return;
+    try { localStorage.setItem(LAST_MENU_KEY, id); } catch (er) {}
+    closeSheet();
+    setMenu(e.menu, e.myOrder);
+    render(); window.scrollTo(0, 0);
+    if (S.myOrder) loadPayMethods();
+  }
+  function reloadMenus_() {
+    return api('getMenu').then(function (r) { syncMenuEntry_(); applyMenuList_(r, ''); if (S.tab === 'order') render(); }).catch(function () {});
+  }
+  function staleHtml_() {
+    if (S.staleError) return '<div class="banner err small">⚠️ 更新失敗，畫面是上次的資料：' + esc(S.staleError) + '</div>';
+    return S.stale ? '<div class="stale"><span class="spinner inline"></span> 更新中…（先顯示上次的資料）</div>' : '';
+  }
+  function sameDay_(ms) { return formatTime_(ms).split(' ')[0] === formatTime_(Date.now()).split(' ')[0]; }
+  function switcherHtml_() {
+    if (S.menuList.length < 2) return '';
+    return '<div class="menusw" role="tablist">' + S.menuList.map(function (x) {
+      var m = x.menu, on = S.menu && m.menuId === S.menu.menuId;
+      var o = on ? S.myOrder : x.myOrder;
+      return '<button class="mtab' + (on ? ' on' : '') + (m.open ? '' : ' closed') + '" data-act="switchMenu" data-id="' + esc(m.menuId) + '" role="tab">' +
+        '<span class="mname">' + esc(m.store) + '</span>' +
+        '<span class="msub">' + (m.open ? '⏰ ' + esc(sameDay_(m.cutoff) ? m.cutoffText.replace(/^\d+\/\d+ /, '') : m.cutoffText) + ' 截止' : '已截止') + '</span>' +
+        (o ? '<span class="mmine">✓ 已點 ' + money(o.amount) + '</span>' : '') + '</button>';
+    }).join('') + '</div>';
   }
 
   function draftKey() { return 'lunch_cart_' + (S.menu ? S.menu.menuId : ''); }
@@ -207,6 +332,7 @@
     var c = { itemId: l.itemId, option: l.option || '', qty: l.qty, note: l.note || '' };
     if (l.sweet) c.sweet = l.sweet;
     if (l.ice) c.ice = l.ice;
+    if (l.addons && l.addons.length) c.addons = l.addons.map(function (a) { return typeof a === 'object' ? a.id : a; });
     return c;
   }
   /** 跟後端用同一套規則決定規格（見 Core.gs resolveOption_），舊訂單沒選規格時畫面和後端算出來的一樣 */
@@ -221,12 +347,22 @@
     } catch (e) {}
   }
   function itemById(id) { return (S.menu.items || []).filter(function (i) { return i.id === id; })[0]; }
-  function unitPrice(it, option) {
-    try { return (it.price || 0) + resolveOption_(it, option).add; } catch (e) { return it.price || 0; }
+  function addonsSum_(ids) {
+    var sum = 0;
+    (ids || []).forEach(function (id) { var a = itemById(id); if (a) sum += a.price || 0; });
+    return sum;
+  }
+  function addonNames_(ids) {
+    return (ids || []).map(function (id) { var a = itemById(id); return a ? a.name : ''; }).filter(function (x) { return x; });
+  }
+  function unitPrice(it, option, addons) {
+    var base;
+    try { base = (it.price || 0) + resolveOption_(it, option).add; } catch (e) { base = it.price || 0; }
+    return base + addonsSum_(addons);
   }
   function cartTotals() {
     var qty = 0, amt = 0;
-    S.cart.forEach(function (l) { var it = itemById(l.itemId); if (!it) return; qty += l.qty; amt += unitPrice(it, l.option) * l.qty; });
+    S.cart.forEach(function (l) { var it = itemById(l.itemId); if (!it) return; qty += l.qty; amt += unitPrice(it, l.option, l.addons) * l.qty; });
     return { qty: qty, amount: amt };
   }
   function demoCart() {
@@ -260,11 +396,12 @@
   function renderOrder() {
     var m = S.menu;
     if (!m) {
-      $app.innerHTML = '<div class="empty"><div class="big">🍽️</div><p>今天還沒有發布菜單</p>' +
+      $app.innerHTML = staleHtml_() + '<div class="empty"><div class="big">🍽️</div><p>今天還沒有發布菜單</p>' +
         (S.isAdmin ? '<button class="btn primary" data-act="tab" data-tab="admin">去發布菜單</button>' : '<p class="muted">等管理員發布後再回來看看</p>') + '</div>' + myIdLink();
       return;
     }
-    var h = '<div class="card"><div class="row between">' + statusChip(m) +
+    syncMenuEntry_();
+    var h = staleHtml_() + switcherHtml_() + '<div class="card"><div class="row between">' + statusChip(m) +
       (m.phone ? '<a class="muted small" href="tel:' + esc(m.phone.replace(/[^\d+]/g, '')) + '">📞 ' + esc(m.phone) + '</a>' : '') + '</div>' +
       '<div class="store">' + esc(m.store) + '</div>' +
       '<div class="muted">⏰ ' + esc(m.cutoffText) + ' 截止 ' + remainText(m) + '</div>' +
@@ -282,6 +419,7 @@
     S.cart.forEach(function (l) { counts[l.itemId] = (counts[l.itemId] || 0) + l.qty; });
     var lastCat = null;
     (m.items || []).forEach(function (it) {
+      if (isAddonItem_(it)) return; // 加料不單獨列出，在選品項時勾選
       var cat = it.category || '';
       if (cat !== lastCat) { if (cat) h += '<div class="cat">' + esc(cat) + '</div>'; lastCat = cat; }
       h += '<div class="item"><div class="info"><div class="name">' + esc(it.name) + '</div>' +
@@ -290,6 +428,11 @@
         '<button class="addbtn" data-act="pick" data-id="' + esc(it.id) + '"' + (m.open ? '' : ' disabled') + ' aria-label="加入">＋' +
         (counts[it.id] ? '<span class="badge">' + counts[it.id] + '</span>' : '') + '</button></div>';
     });
+    var addons = menuAddons_(m.items);
+    if (addons.length) {
+      h += '<div class="cat">加料</div><p class="muted small" style="margin:0 0 8px">' + esc(addons.map(function (a) { return a.name + ' +' + a.price; }).join('、')) +
+        '<br>點' + (m.items.some(function (x) { return !isAddonItem_(x) && isDrinkItem_(x); }) ? '飲料' : '品項') + '時可以勾選加料。</p>';
+    }
     $app.innerHTML = h + myIdLink();
 
     if (S.cart.length || S.myOrder) {
@@ -315,7 +458,8 @@
   function openPick(id) {
     var it = itemById(id);
     if (!it) return;
-    pick = { it: it, option: defaultOption_(it), qty: 1, note: '', sweet: '', ice: '', drink: isDrinkItem_(it), warn: false };
+    pick = { it: it, option: defaultOption_(it), qty: 1, note: '', sweet: '', ice: '', drink: isDrinkItem_(it), warn: false,
+      addons: [], canAddon: addonAppliesTo_(it, S.menu.items) };
     renderPick();
   }
   function renderPick() {
@@ -342,23 +486,33 @@
         return '<button class="opt' + (pick.ice === v ? ' on' : '') + '" data-act="ice" data-v="' + esc(v) + '">' + esc(v) + '</button>';
       }).join('') + '</div>';
     }
+    if (pick.canAddon) {
+      h += '<div class="label">加料 <span class="muted small">（可複選）</span></div><div>' + menuAddons_(S.menu.items).map(function (a) {
+        return '<button class="opt addon' + (pick.addons.indexOf(a.id) >= 0 ? ' on' : '') + '" data-act="addon" data-v="' + esc(a.id) + '">' +
+          esc(a.name) + ' +' + a.price + '</button>';
+      }).join('') + '</div>';
+    }
     h += '<div class="label">備註（選填）</div><input class="txt" id="pickNote" maxlength="60" placeholder="' + (pick.drink ? '例如：少冰一點、去珍珠' : '例如：少飯、不要香菜') + '" value="' + esc(pick.note) + '">';
     if (pick.drink && pick.warn && !(pick.sweet && pick.ice)) {
       h += '<div class="banner warn" style="margin-top:10px">請先選' + (!pick.sweet ? '「甜度」' : '') + (!pick.sweet && !pick.ice ? '和' : '') + (!pick.ice ? '「冰塊」' : '') + '</div>';
     }
-    h += '<button class="btn primary block" style="margin-top:14px" data-act="addLine">加入 ' + money(unitPrice(it, pick.option) * pick.qty) + '</button>';
+    h += '<button class="btn primary block" style="margin-top:14px" data-act="addLine">加入 ' + money(unitPrice(it, pick.option, pick.addons) * pick.qty) + '</button>';
     h += '<p class="muted small">同一道菜想要不同備註（例如一份少飯、一份正常），請分開加入。</p></div>';
     showSheet(h);
   }
   function showSheet(h) { $sheet.innerHTML = h; $sheet.classList.remove('hidden'); }
   function closeSheet() { $sheet.classList.add('hidden'); $sheet.innerHTML = ''; pick = null; }
 
-  function lineKey_(l) { return l.itemId + '|' + (l.option || '') + '|' + (l.note || '') + '|' + (l.sweet || '') + '|' + (l.ice || ''); }
+  function lineKey_(l) { return l.itemId + '|' + (l.option || '') + '|' + (l.note || '') + '|' + (l.sweet || '') + '|' + (l.ice || '') + '|' + (l.addons || []).join(','); }
   function addLine() {
     var note = cleanText_(document.getElementById('pickNote').value, 60);
     var nl = { itemId: pick.it.id, option: pick.option, qty: pick.qty, note: note };
     if (pick.drink && pick.sweet) nl.sweet = pick.sweet;
     if (pick.drink && pick.ice) nl.ice = pick.ice;
+    if (pick.canAddon && pick.addons.length) {
+      var order = menuAddons_(S.menu.items).map(function (a) { return a.id; });
+      nl.addons = pick.addons.slice().sort(function (a, b) { return order.indexOf(a) - order.indexOf(b); });
+    }
     var key = lineKey_(nl);
     var ex = S.cart.filter(function (l) { return lineKey_(l) === key; })[0];
     if (ex) ex.qty = Math.min(50, ex.qty + pick.qty);
@@ -426,7 +580,7 @@
     if (S.payBusy || !S.menu) return;
     S.payBusy = true; refreshPayUi();
     api('claimPaid', { menuId: S.menu.menuId, claimed: claimed }).then(function (r) {
-      S.payBusy = false; S.myOrder = r.myOrder;
+      S.payBusy = false; S.myOrder = r.myOrder; syncMenuEntry_();
       refreshPayUi();
       toast(claimed ? '已通知管理員，等他確認收款' : '已取消');
     }).catch(function (e) { S.payBusy = false; refreshPayUi(); toast(e.message, 4000); });
@@ -442,10 +596,11 @@
       var it = itemById(l.itemId);
       if (!it) return;
       var eo = effOption(it, l.option);
-      var dk = drinkText_({ sweet: l.sweet, ice: l.ice });
+      var an = addonNames_(l.addons);
+      var dk = [drinkText_({ sweet: l.sweet, ice: l.ice }), an.length ? '加 ' + an.join('、') : ''].filter(function (x) { return x; }).join(' ');
       h += '<div class="line"><div class="info"><div><b>' + esc(it.name) + '</b>' + (eo ? '（' + esc(eo) + '）' : '') + (dk ? ' <span class="drinktag">' + esc(dk) + '</span>' : '') + '</div>' +
         (l.note ? '<div class="note">備註：' + esc(l.note) + '</div>' : '') +
-        '<div class="muted small">' + money(unitPrice(it, l.option)) + ' × ' + l.qty + ' = ' + money(unitPrice(it, l.option) * l.qty) + '</div></div>' +
+        '<div class="muted small">' + money(unitPrice(it, l.option, l.addons)) + ' × ' + l.qty + ' = ' + money(unitPrice(it, l.option, l.addons) * l.qty) + '</div></div>' +
         (m.open ? '<div class="qtybox sm"><button data-act="lq" data-i="' + i + '" data-d="-1">−</button><span>' + l.qty + '</span><button data-act="lq" data-i="' + i + '" data-d="1">＋</button></div>' : '<b>×' + l.qty + '</b>') +
         '</div>';
     });
@@ -464,7 +619,7 @@
     if (S.saving) return;
     S.saving = true; render();
     api('saveOrder', { menuId: S.menu.menuId, lines: S.cart }).then(function (r) {
-      S.saving = false; S.myOrder = r.myOrder;
+      S.saving = false; S.myOrder = r.myOrder; syncMenuEntry_();
       S.cart = r.myOrder ? r.myOrder.lines.map(cartLine) : [];
       S.dirty = false; saveDraft();
       closeSheet(); render();
@@ -477,7 +632,7 @@
   function cancelOrder() {
     if (!confirm('確定要取消你的整筆訂單嗎？')) return;
     api('cancelOrder', { menuId: S.menu.menuId }).then(function () {
-      S.myOrder = null; S.cart = []; S.dirty = false; saveDraft();
+      S.myOrder = null; syncMenuEntry_(); S.cart = []; S.dirty = false; saveDraft();
       closeSheet(); render(); toast('已取消你的訂單');
     }).catch(function (e) { toast(e.message, 4000); });
   }
@@ -499,10 +654,15 @@
 
   function enterAdmin() {
     if (!S.draft) loadDraft();
-    api('listGroups').then(function (r) { S.groups = r.groups || []; if (S.tab === 'admin') render(); }).catch(function () {});
-    loadMenus();
-    loadStores();
-    loadPayMethods();
+    // bootstrap 剛拿過管理資料（1 分鐘內）就不用再分開抓；只有統計頁要另外讀
+    if (S.adminLoadedAt && Date.now() - S.adminLoadedAt < 60000) {
+      if (S.adminView === 'summary') loadSummary();
+    } else {
+      api('listGroups').then(function (r) { S.groups = r.groups || []; if (S.tab === 'admin') render(); }).catch(function () {});
+      loadMenus();
+      loadStores();
+      loadPayMethods(true);
+    }
     if (!S.storeEdit) {
       try { var se = JSON.parse(localStorage.getItem('lunch_store_edit') || 'null'); if (se) S.storeEdit = se; } catch (e) {}
     }
@@ -510,7 +670,7 @@
   function loadMenus() {
     return api('listMenus').then(function (r) {
       S.menus = r.menus || [];
-      if (!S.sumMenuId && S.menus[0]) S.sumMenuId = S.menus[0].menuId;
+      if (!S.sumMenuId && S.menus[0]) S.sumMenuId = (S.menus.filter(function (m) { return m.open; })[0] || S.menus[0]).menuId;
       if (S.adminView === 'summary') loadSummary();
       else if (S.tab === 'admin') render();
     }).catch(function (e) { toast(e.message, 4000); });
@@ -543,11 +703,17 @@
         '<button class="iconbtn" data-act="delItem" data-i="' + i + '"' + sc + ' aria-label="刪除">🗑</button></div>' +
         '<div class="r2"><input class="txt" data-edit="category" data-i="' + i + '"' + sc + ' placeholder="分類" value="' + esc(it.category || '') + '">' +
         '<input class="txt" data-edit="optionsText" data-i="' + i + '"' + sc + ' placeholder="規格，例如：麵, 粄條, 手工麵疙瘩+10" value="' + esc(it.optionsText || '') + '"></div>' +
-        '<label class="drinkchk"><input type="checkbox" data-drink="1" data-i="' + i + '"' + sc + (draftIsDrink_(it) ? ' checked' : '') + '> 🥤 飲料（點餐時可選甜度、冰塊）</label></div>';
+        '<div class="chkrow"><label class="drinkchk"><input type="checkbox" data-drink="1" data-i="' + i + '"' + sc + (draftIsDrink_(it) ? ' checked' : '') + '> 🥤 飲料（點餐時可選甜度、冰塊）</label>' +
+        '<label class="drinkchk"><input type="checkbox" data-addon="1" data-i="' + i + '"' + sc + (draftIsAddon_(it) ? ' checked' : '') + '> 🧋 加料（不單點，點餐時勾選加在品項上）</label></div></div>';
     });
     h += '<button class="btn block" data-act="addItem"' + sc + '>＋ 新增品項</button>' +
       (items.length ? '<button class="btn danger sm" style="margin-top:8px" data-act="clearItems"' + sc + '>清空全部品項</button>' : '') + '</div>';
     return h;
+  }
+  /** 編輯器裡的品項是不是加料：管理員勾過就用勾的，沒勾過就看分類（加料／配料／加購） */
+  function draftIsAddon_(it) {
+    var b = typeof it.isAddon === 'boolean' ? it.isAddon : null;
+    return b !== null ? b : guessAddon_(it.name, it.category);
   }
   /** 編輯器裡的品項是不是飲料：管理員勾過就用勾的，沒勾過就用關鍵字猜 */
   function draftIsDrink_(it) {
@@ -558,7 +724,7 @@
   function saveEditTarget_(scope) { if (scope === 'store') saveStoreEdit(); else saveAdminDraft(); }
   function itemsFromDraft_(list) {
     return normalizeItems_((list || []).map(function (it) {
-      return { name: it.name, price: it.price === '' ? null : it.price, category: it.category, options: parseOptionsText_(it.optionsText), isDrink: typeof it.isDrink === 'boolean' ? it.isDrink : undefined };
+      return { name: it.name, price: it.price === '' ? null : it.price, category: it.category, options: parseOptionsText_(it.optionsText), isDrink: typeof it.isDrink === 'boolean' ? it.isDrink : undefined, isAddon: typeof it.isAddon === 'boolean' ? it.isAddon : undefined };
     }));
   }
 
@@ -570,13 +736,15 @@
         '<p class="muted">接下來把點餐連結給大家（以下兩種都不會用到推播額度）：</p>' +
         '<button class="btn primary block" data-act="share">用我的 LINE 分享到群組</button>' +
         '<button class="btn block" style="margin-top:8px" data-act="copyLink">複製點餐連結</button>' +
-        '<p class="muted small">或在群組輸入「今日菜單」，機器人會回覆點餐按鈕。</p>' +
+        '<p class="muted small">或在群組輸入「今日菜單」，機器人會回覆所有開放中菜單的點餐按鈕。</p>' +
+        '<p class="muted small">其他開放中的菜單不受影響，大家在點餐頁上方可以切換（例如便當＋飲料）。</p>' +
         '<button class="btn block" style="margin-top:8px" data-act="newDraft">再發布另一份菜單</button></div>';
       var ps = S.publishedStore;
       if (ps) {
         var same = findStoreByName_(ps.store);
         h += '<div class="card"><h2>⭐ 常用店家</h2>';
-        if (S.savedStoreMsg) h += '<div class="banner ok">' + esc(S.savedStoreMsg) + '</div>';
+        if (S.savedStoreMsg) h += '<div class="banner ok">' + esc(S.savedStoreMsg) + (S.storeSaving ? ' <span class="muted small"><span class="spinner inline"></span> 同步中…</span>' : '') + '</div>' +
+          '<div class="storechips"><span class="btn sm">' + (S.storeSaving ? '<span class="spinner inline"></span> ' : '⭐ ') + esc(S.publishedStore.store) + '</span></div>';
         else if (same) {
           h += '<p class="muted">常用店家裡已經有「' + esc(same.name) + '」（' + same.itemCount + ' 項，更新於 ' + esc(same.updatedText) + '）。</p>' +
             '<button class="btn block" data-act="savePublishedStore" data-mode="replace">用這次的菜單更新「' + esc(same.name) + '」</button>' +
@@ -853,14 +1021,14 @@
   }
   function toDraftItems(items) {
     return (items || []).map(function (it) {
-      return { name: it.name, price: it.price, category: it.category || '', optionsText: optionsToText_(it.options), isDrink: typeof it.isDrink === 'boolean' ? it.isDrink : undefined };
+      return { name: it.name, price: it.price, category: it.category || '', optionsText: optionsToText_(it.options), isDrink: typeof it.isDrink === 'boolean' ? it.isDrink : undefined, isAddon: typeof it.isAddon === 'boolean' ? it.isAddon : undefined };
     });
   }
 
   function publish() {
     var d = S.draft;
     var items = d.items.map(function (it) {
-      return { name: it.name, price: it.price === '' ? null : it.price, category: it.category, options: parseOptionsText_(it.optionsText), isDrink: typeof it.isDrink === 'boolean' ? it.isDrink : undefined };
+      return { name: it.name, price: it.price === '' ? null : it.price, category: it.category, options: parseOptionsText_(it.optionsText), isDrink: typeof it.isDrink === 'boolean' ? it.isDrink : undefined, isAddon: typeof it.isAddon === 'boolean' ? it.isAddon : undefined };
     });
     var clean = normalizeItems_(items);
     if (!clean.length) return toast('請至少輸入一個品項');
@@ -878,7 +1046,8 @@
       S.publishedStore = { store: cleanText_(d.store, 40), phone: cleanText_(d.phone, 30), items: clean };
       S.savedStoreMsg = '';
       S.sumMenuId = r.menu.menuId;
-      setMenu(r.menu, null);
+      try { localStorage.setItem(LAST_MENU_KEY, r.menu.menuId); } catch (e) {}
+      syncMenuEntry_(); setMenu(r.menu, null); reloadMenus_();
       S.draft = null; S.photo = null; persistPhoto_(); try { localStorage.removeItem('lunch_admin_draft'); } catch (e) {}
       loadDraft(); loadMenus(); render();
     }).catch(function (e) { S.publishing = false; render(); toast(e.message, 5000); });
@@ -886,7 +1055,7 @@
 
   function share() {
     var m = (S.adminView === 'summary' && S.sum && S.sum.menu) || S.published || S.menu;
-    var text = '🍱 今日午餐：' + (m ? m.store : '') + '\n⏰ ' + (m ? m.cutoffText : '') + ' 截止\n👉 點這裡點餐：' + liffUrl();
+    var text = '🍱 今日午餐：' + (m ? m.store : '') + '\n⏰ ' + (m ? m.cutoffText : '') + ' 截止\n👉 點這裡點餐：' + liffUrl(m && m.menuId);
     if (!MOCK && window.liff && liff.isApiAvailable && liff.isApiAvailable('shareTargetPicker')) {
       liff.shareTargetPicker([{ type: 'text', text: text }]).then(function (res) {
         if (res) toast('已分享');
@@ -909,7 +1078,7 @@
   }
   function refreshAfterStatus() {
     loadMenus();
-    api('getMenu').then(function (r) { setMenu(r.menu, r.myOrder); }).catch(function () {});
+    reloadMenus_();
   }
   function pushAgain() {
     var g = S.groups[0];
@@ -954,7 +1123,7 @@
   }
   function unpaidText() {
     var r = S.sum;
-    return buildUnpaidText_(r.menu, r.summary) + (r.summary.noneCount || r.summary.claimedCount ? '\n👉 到點餐頁「我的訂單」看收款碼，付完按「我付了」：' + liffUrl() : '');
+    return buildUnpaidText_(r.menu, r.summary) + (r.summary.noneCount || r.summary.claimedCount ? '\n👉 到點餐頁「我的訂單」看收款碼，付完按「我付了」：' + liffUrl(r.menu && r.menu.menuId) : '');
   }
   function shareUnpaid() {
     var text = unpaidText();
@@ -1091,6 +1260,10 @@
       '<p class="muted small">存起來的店家，下次發布不用再拍照。</p>';
     if (!S.stores.length) h += '<div class="empty"><div class="big">🏪</div>還沒有常用店家<br><span class="small">發布菜單後可以一鍵存成常用店家，或在這裡新增。</span></div>';
     S.stores.forEach(function (st) {
+      if (st.saving) {
+        h += '<div class="store-row"><div class="info"><div class="nm"><span class="spinner inline"></span> ' + esc(st.name) + '</div><div class="muted small">儲存中…</div></div></div>';
+        return;
+      }
       h += '<div class="store-row"><div class="info"><div class="nm">' + esc(st.name) + '</div>' +
         '<div class="muted small">' + st.itemCount + ' 個品項' + (st.phone ? '・📞 ' + esc(st.phone) : '') + '・更新於 ' + esc(st.updatedText) + '</div></div>' +
         '<button class="btn primary sm" data-act="useStore" data-id="' + esc(st.storeId) + '">用這家發布</button>' +
@@ -1164,7 +1337,7 @@
       e.recognized.forEach(function (n) {
         var idx = -1;
         merged.forEach(function (o, i) { if (cleanText_(o.name).toLowerCase() === cleanText_(n.name).toLowerCase()) idx = i; });
-        if (idx >= 0) merged[idx] = { name: n.name, price: n.price, category: n.category || merged[idx].category, optionsText: n.optionsText, isDrink: typeof n.isDrink === 'boolean' ? n.isDrink : merged[idx].isDrink };
+        if (idx >= 0) merged[idx] = { name: n.name, price: n.price, category: n.category || merged[idx].category, optionsText: n.optionsText, isDrink: typeof n.isDrink === 'boolean' ? n.isDrink : merged[idx].isDrink, isAddon: typeof n.isAddon === 'boolean' ? n.isAddon : merged[idx].isAddon };
         else merged.push(n);
       });
       e.items = merged;
@@ -1183,7 +1356,7 @@
     api('saveStore', { storeId: e.storeId || undefined, name: e.name, phone: e.phone, items: items }).then(function (r) {
       S.storeEdit = null; saveStoreEdit();
       toast(r.created ? '已新增常用店家「' + r.store.name + '」' : '已更新「' + r.store.name + '」');
-      loadStores();
+      if (r.stores) { S.stores = r.stores; render(); } else loadStores();
     }).catch(function (err) { toast(err.message, 4000); });
   }
 
@@ -1196,15 +1369,31 @@
     }).catch(function (err) { toast(err.message, 4000); });
   }
 
+  /**
+   * 存成常用店家：先樂觀地顯示成功（店家標籤上轉圈圈），背景再存；失敗就復原並顯示原因。
+   */
   function savePublishedStore(mode) {
     var ps = S.publishedStore;
-    if (!ps) return;
+    if (!ps || S.storeSaving) return;
     var same = findStoreByName_(ps.store);
+    var before = { stores: S.stores.slice(), msg: S.savedStoreMsg };
+    var tmpId = same ? same.storeId : 'tmp' + Date.now();
+    var optimistic = { storeId: tmpId, name: ps.store, phone: ps.phone, items: ps.items, itemCount: ps.items.length, updatedAt: Date.now(), updatedText: formatTime_(Date.now()), saving: true };
+    S.stores = [optimistic].concat(S.stores.filter(function (x) { return x.storeId !== tmpId; }));
+    S.savedStoreMsg = !same ? '已存成常用店家 ⭐' : (mode === 'merge' ? '已合併到常用店家 ⭐' : '已更新常用店家 ⭐');
+    S.storeSaving = true;
+    render();
     api('saveStore', { storeId: same ? same.storeId : undefined, name: ps.store, phone: ps.phone, items: ps.items, mode: mode, keepPhoneIfEmpty: true })
       .then(function (r) {
-        S.savedStoreMsg = r.created ? '已存成常用店家 ⭐' : (mode === 'merge' ? '已合併到常用店家 ⭐' : '已更新常用店家 ⭐');
-        loadStores();
-      }).catch(function (err) { toast(err.message, 4000); });
+        S.storeSaving = false;
+        if (r.stores) S.stores = r.stores; else loadStores();
+        render();
+      }).catch(function (err) {
+        S.storeSaving = false;
+        S.stores = before.stores; S.savedStoreMsg = before.msg;
+        render();
+        toast('存成常用店家失敗：' + err.message, 5000);
+      });
   }
 
   /* ---------------- 事件 ---------------- */
@@ -1225,6 +1414,12 @@
       case 'pick': openPick(el.dataset.id); break;
       case 'opt': pick.option = el.dataset.v; pick.note = document.getElementById('pickNote').value; renderPick(); break;
       case 'sweet': pick.note = document.getElementById('pickNote').value; pick.sweet = pick.sweet === el.dataset.v ? '' : el.dataset.v; renderPick(); break;
+      case 'addon':
+        pick.note = document.getElementById('pickNote').value;
+        var ai2 = pick.addons.indexOf(el.dataset.v);
+        if (ai2 >= 0) pick.addons.splice(ai2, 1); else pick.addons.push(el.dataset.v);
+        renderPick(); break;
+      case 'switchMenu': switchMenu_(el.dataset.id); break;
       case 'ice': pick.note = document.getElementById('pickNote').value; pick.ice = pick.ice === el.dataset.v ? '' : el.dataset.v; renderPick(); break;
       case 'pq': pick.note = document.getElementById('pickNote').value; pick.qty = Math.max(1, Math.min(50, pick.qty + Number(el.dataset.d))); renderPick(); break;
       case 'addLine':
@@ -1290,7 +1485,7 @@
         break;
       }
       case 'share': share(); break;
-      case 'copyLink': copyText(liffUrl()); break;
+      case 'copyLink': copyText(liffUrl(S.published && S.published.menuId)); break;
       case 'copyCall': copyText(S.sum.callText); break;
       case 'refresh': loadMenus(); break;
       case 'closeMenu': closeMenu(); break;
@@ -1322,6 +1517,12 @@
       var tgd = editTarget_(t.dataset.scope);
       tgd.items[Number(t.dataset.i)].isDrink = !!t.checked;
       tgd.dirty = true; saveEditTarget_(t.dataset.scope);
+    } else if (t.dataset && t.dataset.addon) {
+      var tga = editTarget_(t.dataset.scope);
+      var ai = tga.items[Number(t.dataset.i)];
+      ai.isAddon = !!t.checked;
+      if (ai.isAddon) ai.isDrink = false;
+      tga.dirty = true; saveEditTarget_(t.dataset.scope); render();
     } else if (t.id === 'payImageInput' && t.files && t.files[0] && S.payEdit) {
       compressPayImage(t.files[0]).then(function (d) { S.payEdit.image = d; S.payEdit.imageChanged = true; S.payEdit.removeImage = false; render(); })
         .catch(function (e) { toast(e.message, 5000); });

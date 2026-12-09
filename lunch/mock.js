@@ -17,11 +17,27 @@
     { name: '珍珠奶茶', price: 45, category: '飲料' },
     { name: '茶葉蛋', price: 15, category: '小菜' }
   ]);
+  // 第二份菜單：飲料店（有加料區），示範同時開好幾份菜單
+  var drinkItems = normalizeItems_([
+    { name: '珍珠奶茶', price: 55, category: '奶茶', isDrink: true },
+    { name: '四季春青茶', price: 35, category: '茶飲', isDrink: true },
+    { name: '招牌紅茶', price: 30, category: '茶飲', isDrink: true },
+    { name: '冬瓜檸檬', price: 50, category: '果茶', isDrink: true },
+    { name: '草仔粿', price: 15, category: '加料', isAddon: true },
+    { name: '招牌粉粿', price: 10, category: '加料', isAddon: true },
+    { name: '琥珀粉圓', price: 10, category: '加料', isAddon: true },
+    { name: '雙粉', price: 15, category: '加料', isAddon: true },
+    { name: '蘆薈', price: 10, category: '加料', isAddon: true },
+    { name: '嫩仙草', price: 10, category: '加料', isAddon: true }
+  ]);
   var me = { userId: 'Umock000000000000000000000000me', name: '柏全', picture: '' };
   var state = {
     menus: [{
       menuId: 'mdemo', createdAt: now - 3600e3, store: '好味便當', phone: '02-2345-6789',
       cutoff: now + 95 * 60000, status: 'open', items: sampleItems, note: '12:00 送到 3 樓'
+    }, {
+      menuId: 'mdrink', createdAt: now - 1800e3, store: '茶湯會', phone: '02-2555-1234',
+      cutoff: now + 125 * 60000, status: 'open', items: drinkItems, note: '下午茶 14:30 送到'
     }],
     orders: [],
     groups: [{ groupId: 'Cmockgroup1', name: '資訊部午餐群', lastSeen: now }],
@@ -30,9 +46,9 @@
       { storeId: 's2', name: '阿嬤的家常麵館', phone: '02-2567-8901', items: normalizeItems_([{ name: '炸醬麵', price: 70, category: '麵類', options: [{ name: '大', add: 15 }] }, { name: '酸辣湯餃', price: 85, category: '水餃' }]), createdAt: now - 86400e3 * 9, updatedAt: now - 86400e3 * 9 }
     ]
   };
-  function addOrder(uid, name, lines, paid, t, claimedAt) {
-    var r = sanitizeLines_(lines, sampleItems);
-    state.orders.push({ menuId: 'mdemo', userId: uid, name: name, lines: r.lines, amount: r.amount, paid: paid, updatedAt: now - t,
+  function addOrder(uid, name, lines, paid, t, claimedAt, menuId) {
+    var r = sanitizeLines_(lines, menuId === 'mdrink' ? drinkItems : sampleItems);
+    state.orders.push({ menuId: menuId || 'mdemo', userId: uid, name: name, lines: r.lines, amount: r.amount, paid: paid, updatedAt: now - t,
       claimedAt: claimedAt || 0, confirmedAt: paid ? now - 600e3 : 0 });
   }
   // 假的 QR code 圖片（只是示意，不能掃）
@@ -62,6 +78,10 @@
   addOrder('U5', '志豪', [{ itemId: 'i1', option: '大', qty: 1 }, { itemId: 'i9', qty: 1 }], true, 500e3);
   addOrder('U6', '雅婷', [{ itemId: 'i11', option: '粄條', qty: 1, note: '不要辣' }], false, 100e3);
 
+  addOrder('U1', '小美', [{ itemId: 'i1', qty: 1, sweet: '半糖', ice: '少冰', addons: ['i9', 'i10'] }], false, 800e3, 0, 'mdrink');
+  addOrder('U2', '阿明', [{ itemId: 'i1', qty: 1, sweet: '半糖', ice: '少冰', addons: ['i9', 'i10'] }, { itemId: 'i2', qty: 1, sweet: '無糖', ice: '去冰' }], false, 700e3, 0, 'mdrink');
+  addOrder('U4', '佳玲', [{ itemId: 'i1', qty: 1, sweet: '微糖（3分）', ice: '正常冰', addons: ['i7'] }], true, 600e3, 0, 'mdrink');
+
   function pubStore(s) {
     return { storeId: s.storeId, name: s.name, phone: s.phone, items: s.items, itemCount: s.items.length, updatedAt: s.updatedAt, updatedText: formatTime_(s.updatedAt) };
   }
@@ -76,7 +96,16 @@
   }
   var handlers = {
     me: function () { return { user: me, isAdmin: true }; },
-    getMenu: function () { var m = cur(); return { user: me, isAdmin: true, now: Date.now(), menu: pub(m), myOrder: mine(m) }; },
+    getMenu: function (d) {
+      var list = activeMenus_(state.menus, Date.now(), d && d.menuId).map(function (m) { return { menu: pub(m), myOrder: mine(m) }; });
+      return { user: me, isAdmin: true, now: Date.now(), menus: list, menu: list[0] ? list[0].menu : null, myOrder: list[0] ? list[0].myOrder : null };
+    },
+    bootstrap: function (d) {
+      var r = handlers.getMenu(d);
+      r.payMethods = state.pays;
+      r.admin = { menus: handlers.listMenus().menus, stores: handlers.listStores().stores, groups: state.groups };
+      return r;
+    },
     saveOrder: function (d) {
       var m = byId(d.menuId);
       if (!menuIsOpen_(m, Date.now())) throw new Error('已經截止囉，不能再修改。');
@@ -164,18 +193,18 @@
         var merged = target.items.slice();
         items.forEach(function (n) {
           var idx = -1; merged.forEach(function (o, i) { if (eq(o.name, n.name)) idx = i; });
-          if (idx >= 0) merged[idx] = { name: n.name, price: n.price, category: n.category || merged[idx].category, options: n.options }; else merged.push(n);
+          if (idx >= 0) merged[idx] = { name: n.name, price: n.price, category: n.category || merged[idx].category, options: n.options, isDrink: n.isDrink, isAddon: n.isAddon }; else merged.push(n);
         });
         items = normalizeItems_(merged);
       }
       if (target) {
         target.name = name; if (d.phone || !d.keepPhoneIfEmpty) target.phone = cleanText_(d.phone, 30);
         target.items = items; target.updatedAt = Date.now();
-        return { store: pubStore(target), created: false };
+        return { store: pubStore(target), created: false, stores: handlers.listStores().stores };
       }
       var st = { storeId: 's' + Date.now().toString(36), name: name, phone: cleanText_(d.phone, 30), items: items, createdAt: Date.now(), updatedAt: Date.now() };
       state.stores.push(st);
-      return { store: pubStore(st), created: true };
+      return { store: pubStore(st), created: true, stores: handlers.listStores().stores };
     },
     deleteStore: function (d) {
       state.stores = state.stores.filter(function (x) { return x.storeId !== d.storeId; });
@@ -194,7 +223,7 @@
             r.ok = true;
             resolve(JSON.parse(JSON.stringify(r)));
           } catch (e) { reject(e); }
-        }, action === 'extractMenu' ? (window.__mockExtractDelay || 900) : 60);
+        }, action === 'extractMenu' ? (window.__mockExtractDelay || 900) : (window.__mockDelay || (/[?&]slow=1/.test(location.search) ? 1500 : 60)));
       });
     }
   };

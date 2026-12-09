@@ -142,6 +142,43 @@ function toBoolOrNull_(v) {
   return null;
 }
 
+/**
+ * 加料（配料、加購）：菜單上「加料」區的品項，例如 珍珠 +10、蘆薈 +15。
+ * 不單獨點，而是在點飲料時勾選，加在那一杯的價格上。
+ * 有明確標記 isAddon（AI 或管理員設定）就用標記；沒有標記的舊資料看分類名稱猜。
+ */
+var ADDON_CAT_RE_ = /加料|配料|加購|加點|^加$|^可加|^另加|^加價|^\+$/;
+function guessAddon_(name, category) {
+  var c = cleanText_(category);
+  return !!c && ADDON_CAT_RE_.test(c);
+}
+function isAddonItem_(it) {
+  if (!it) return false;
+  if (it.isAddon === true || it.isAddon === false) return it.isAddon;
+  return guessAddon_(it.name, it.category);
+}
+/** 菜單上的加料清單 [{id,name,price}] */
+function menuAddons_(items) {
+  return (items || []).filter(isAddonItem_).map(function (a) { return { id: a.id, name: a.name, price: a.price || 0 }; });
+}
+/**
+ * 這個品項可不可以加料：
+ * - 菜單有飲料 → 只有飲料可以加料
+ * - 菜單沒有飲料（例如豆花店）→ 每個品項都可以加料
+ */
+function addonAppliesTo_(it, items) {
+  if (!it || isAddonItem_(it)) return false;
+  var list = items || [];
+  if (!list.some(isAddonItem_)) return false;
+  var hasDrink = list.some(function (x) { return !isAddonItem_(x) && isDrinkItem_(x); });
+  return hasDrink ? isDrinkItem_(it) : true;
+}
+/** 加料文字，例如「加 蘆薈、嫩仙草」 */
+function addonText_(l) {
+  var a = (l && l.addons) || [];
+  return a.length ? '加 ' + a.map(function (x) { return x.name; }).join('、') : '';
+}
+
 var DRINK_SWEET_ = ['無糖', '微糖（3分）', '半糖', '少糖（7分）', '全糖'];
 var DRINK_ICE_ = ['去冰', '微冰', '少冰', '正常冰'];
 
@@ -182,6 +219,8 @@ function normalizeItems_(items) {
     // isDrink：只有明確設定（true/false）才存；沒設定的舊資料由 isDrinkItem_ 用關鍵字判斷
     var drink = toBoolOrNull_(it.isDrink);
     if (drink !== null) item.isDrink = drink;
+    var addon = toBoolOrNull_(it.isAddon);
+    if (addon !== null) item.isAddon = addon;
     out.push(item);
   });
   return out;
@@ -194,8 +233,8 @@ function normalizeItems_(items) {
 function sanitizeLines_(lines, items) {
   if (!Array.isArray(lines)) throw new Error('訂單格式錯誤');
   if (lines.length > 30) throw new Error('品項太多了（最多 30 行）');
-  var byId = {};
-  (items || []).forEach(function (it) { byId[it.id] = it; });
+  var byId = {}, pos = {};
+  (items || []).forEach(function (it, i) { byId[it.id] = it; pos[it.id] = i; });
   var out = [], merged = {}, amount = 0;
   lines.forEach(function (l) {
     var it = byId[l && l.itemId];
@@ -209,8 +248,24 @@ function sanitizeLines_(lines, items) {
     var drink = isDrinkItem_(it);
     var sweet = drink ? cleanDrinkChoice_(l.sweet, DRINK_SWEET_) : '';
     var ice = drink ? cleanDrinkChoice_(l.ice, DRINK_ICE_) : '';
-    var unit = (it.price || 0) + add;
-    var key = it.id + '|' + option + '|' + note + '|' + sweet + '|' + ice;
+    // 加料：只接受這份菜單上的加料品項，價格用菜單上的
+    var addons = [], seenA = {};
+    var wanted = Array.isArray(l.addons) ? l.addons : [];
+    if (wanted.length) {
+      if (!addonAppliesTo_(it, items)) throw new Error('「' + it.name + '」不能加料');
+      if (wanted.length > 12) throw new Error('加料太多了');
+      wanted.forEach(function (w) {
+        var a = byId[w && typeof w === 'object' ? w.id : w];
+        if (!a || !isAddonItem_(a)) throw new Error('找不到這個加料，請重新整理頁面');
+        if (seenA[a.id]) return;
+        seenA[a.id] = 1;
+        addons.push({ id: a.id, name: a.name, price: a.price || 0 });
+      });
+      addons.sort(function (x, y) { return pos[x.id] - pos[y.id]; });
+    }
+    var addSum = addons.reduce(function (t, a) { return t + a.price; }, 0);
+    var unit = (it.price || 0) + add + addSum;
+    var key = it.id + '|' + option + '|' + note + '|' + sweet + '|' + ice + '|' + addons.map(function (a) { return a.id; }).join(',');
     if (merged[key]) {
       merged[key].qty += qty;
       merged[key].subtotal = merged[key].qty * merged[key].unitPrice;
@@ -221,6 +276,7 @@ function sanitizeLines_(lines, items) {
       };
       if (sweet) merged[key].sweet = sweet;
       if (ice) merged[key].ice = ice;
+      if (addons.length) merged[key].addons = addons;
       out.push(merged[key]);
     }
   });
@@ -292,7 +348,8 @@ function buildUnpaidText_(menu, summary) {
 
 /** 一行訂單的名稱：品名（規格） 甜度 冰塊，例如「珍珠奶茶（大） 半糖 少冰」 */
 function lineLabel_(l) {
-  return l.name + (l.option ? '（' + l.option + '）' : '') + (l.sweet ? ' ' + l.sweet : '') + (l.ice ? ' ' + l.ice : '');
+  var a = addonText_(l);
+  return l.name + (l.option ? '（' + l.option + '）' : '') + (l.sweet ? ' ' + l.sweet : '') + (l.ice ? ' ' + l.ice : '') + (a ? ' ' + a : '');
 }
 
 /** 飲料客製（甜度、冰塊）的文字，例如「半糖 少冰」 */
@@ -313,7 +370,8 @@ function computeSummary_(menuItems, orders) {
     .forEach(function (o) {
       var amt = 0;
       (o.lines || []).forEach(function (l) {
-        var key = l.itemId + '|' + (l.option || '') + '|' + (l.sweet || '') + '|' + (l.ice || '');
+        var key = l.itemId + '|' + (l.option || '') + '|' + (l.sweet || '') + '|' + (l.ice || '') + '|' +
+          ((l.addons || []).map(function (a) { return a.id; }).join(','));
         var g = groups[key];
         if (!g) {
           g = groups[key] = {
@@ -424,6 +482,30 @@ function menuIsOpen_(menu, now) {
   return !!menu && menu.status === 'open' && (now || Date.now()) < Number(menu.cutoff);
 }
 
+/**
+ * 點餐頁要列出的菜單（可以同時開好幾份，例如便當＋飲料）：
+ * - 開放中的菜單全部列出（先發布的排前面）
+ * - 已截止但截止不到 18 小時的也列出（還要看自己的訂單、付款）
+ * - 都沒有的話，列出最新的一份（跟舊版一樣）
+ * - wantId（分享連結指定的菜單）一定會列出
+ * 最多 8 份。
+ */
+var ACTIVE_RECENT_MS_ = 18 * 3600 * 1000;
+function activeMenus_(menus, now, wantId) {
+  now = now || Date.now();
+  var all = (menus || []).slice().sort(function (a, b) { return b.createdAt - a.createdAt; });
+  var act = all.filter(function (m) { return menuIsOpen_(m, now) || Number(m.cutoff) > now - ACTIVE_RECENT_MS_; });
+  if (!act.length && all.length) act = [all[0]];
+  var open = act.filter(function (m) { return menuIsOpen_(m, now); }).sort(function (a, b) { return a.createdAt - b.createdAt; });
+  var closed = act.filter(function (m) { return !menuIsOpen_(m, now); });
+  var out = open.concat(closed).slice(0, 8);
+  if (wantId && !out.some(function (m) { return m.menuId === String(wantId); })) {
+    var w = all.filter(function (m) { return m.menuId === String(wantId); })[0];
+    if (w) out.push(w);
+  }
+  return out;
+}
+
 /** 從 start 開始，找出成對的最外層 JSON（物件或陣列），會忽略字串裡的括號。沒有結尾就回傳空字串 */
 function balancedFrom_(t, start) {
   var open = t[start], close = open === '{' ? '}' : ']', depth = 0, inStr = false, esc = false;
@@ -512,6 +594,8 @@ if (typeof module !== 'undefined' && module.exports) {
     buildUnpaidText_: buildUnpaidText_,
     parseGeminiJson_: parseGeminiJson_, lineLabel_: lineLabel_, defaultOption_: defaultOption_, hasStandardOption_: hasStandardOption_,
     isDrinkItem_: isDrinkItem_, guessDrink_: guessDrink_, drinkText_: drinkText_, DRINK_SWEET_: DRINK_SWEET_, DRINK_ICE_: DRINK_ICE_,
-    resolveOption_: resolveOption_, findJsonCandidates_: findJsonCandidates_
+    resolveOption_: resolveOption_, findJsonCandidates_: findJsonCandidates_,
+    isAddonItem_: isAddonItem_, guessAddon_: guessAddon_, menuAddons_: menuAddons_, addonAppliesTo_: addonAppliesTo_, addonText_: addonText_,
+    activeMenus_: activeMenus_
   };
 }
