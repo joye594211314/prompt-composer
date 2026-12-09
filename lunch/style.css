@@ -131,3 +131,5 @@ textarea.txt{resize:vertical}
 .drinktag{color:#0b6fa4;font-weight:600}
 .drinkchk{display:flex;align-items:center;gap:6px;margin-top:6px;font-size:14px;color:#444}
 .drinkchk input{width:18px;height:18px;margin:0}
+.banner.info{background:#e8f1fd;color:#1d4f91}
+.banner.detail,.banner.err.detail{white-space:pre-line;word-break:break-all;margin-top:8px;font-size:13px}

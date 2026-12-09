@@ -520,8 +520,10 @@
     }
     h += '<div class="card"><h2>① 拍菜單，讓 AI 辨識</h2>' +
       '<label class="btn primary block">📷 拍照或選照片<input type="file" accept="image/*" id="photoInput" hidden></label>' +
-      (S.photo ? '<img class="photo" src="' + S.photo.dataUrl + '" alt="菜單照片">' : '') +
-      (S.photo ? '<button class="btn block" data-act="extract"' + (S.extracting ? ' disabled' : '') + '>' +
+      photoStatusHtml_('') +
+      (S.photo && !S.photoLoading ? '<img class="photo" src="' + S.photo.dataUrl + '" alt="菜單照片">' : '') +
+      (S.extractError ? '<div class="banner err detail">' + esc(S.extractError) + '</div>' : '') +
+      (S.photo && !S.photoLoading ? '<button class="btn block" data-act="extract"' + (S.extracting ? ' disabled' : '') + '>' +
         (S.extracting ? '<span class="spinner inline"></span> <span id="extractProgress">' + extractProgressText() + '</span>' : '🤖 用 AI 辨識這張照片') + '</button>' : '') +
       '<p class="muted small">照片會先在手機上縮小再上傳。AI 可能會看錯，請務必核對下面的品項和價格。</p></div>';
 
@@ -603,21 +605,112 @@
     return h;
   }
 
-  function resizeImage(file, max) {
+  /**
+   * 讀照片並縮小成 JPEG。iPhone（LINE 內建瀏覽器）偶爾第一次讀不到圖，所以：
+   *   1. 優先用 createImageBitmap（比較穩，也會處理照片方向）
+   *   2. 不行再用 <img> + blob 網址
+   *   3. 再不行用 FileReader 讀成 data URL
+   *   每一種都有逾時，失敗會自動換下一種，不會「什麼都沒發生」。
+   */
+  function withTimeout_(promise, ms, msg) {
     return new Promise(function (resolve, reject) {
-      var url = URL.createObjectURL(file);
+      var done = false;
+      var t = setTimeout(function () { if (!done) { done = true; reject(new Error(msg || 'timeout')); } }, ms);
+      promise.then(function (v) { if (!done) { done = true; clearTimeout(t); resolve(v); } },
+        function (e) { if (!done) { done = true; clearTimeout(t); reject(e); } });
+    });
+  }
+  function drawToJpeg_(src, sw, sh, max, quality) {
+    var scale = Math.min(1, max / Math.max(sw, sh));
+    var w = Math.max(1, Math.round(sw * scale)), h = Math.max(1, Math.round(sh * scale));
+    var c = document.createElement('canvas'); c.width = w; c.height = h;
+    var ctx = c.getContext('2d'); ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, w, h); ctx.drawImage(src, 0, 0, w, h);
+    var dataUrl = c.toDataURL('image/jpeg', quality || 0.8);
+    if (!dataUrl || dataUrl.length < 100 || dataUrl.indexOf('data:image/jpeg') !== 0) throw new Error('empty');
+    return { dataUrl: dataUrl, base64: dataUrl.split(',')[1] };
+  }
+  function decodeViaBitmap_(file, max) {
+    if (typeof window.createImageBitmap !== 'function') return Promise.reject(new Error('no bitmap'));
+    return withTimeout_(window.createImageBitmap(file, { imageOrientation: 'from-image' }).catch(function () { return window.createImageBitmap(file); }), 15000, 'bitmap timeout')
+      .then(function (bmp) {
+        try { return drawToJpeg_(bmp, bmp.width, bmp.height, max); }
+        finally { if (bmp.close) bmp.close(); }
+      });
+  }
+  function decodeViaImg_(src, max, revoke) {
+    return withTimeout_(new Promise(function (resolve, reject) {
       var img = new Image();
-      img.onload = function () {
-        var scale = Math.min(1, max / Math.max(img.naturalWidth, img.naturalHeight));
-        var w = Math.round(img.naturalWidth * scale), h = Math.round(img.naturalHeight * scale);
-        var c = document.createElement('canvas'); c.width = w; c.height = h;
-        var ctx = c.getContext('2d'); ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, w, h); ctx.drawImage(img, 0, 0, w, h);
-        URL.revokeObjectURL(url);
-        var dataUrl = c.toDataURL('image/jpeg', 0.8);
-        resolve({ dataUrl: dataUrl, base64: dataUrl.split(',')[1] });
+      var finish = function () {
+        if (!img.naturalWidth || !img.naturalHeight) { reject(new Error('empty image')); return; }
+        try { resolve(drawToJpeg_(img, img.naturalWidth, img.naturalHeight, max)); } catch (e) { reject(e); }
       };
-      img.onerror = function () { URL.revokeObjectURL(url); reject(new Error('讀不到這張照片，請改用 JPG 或 PNG')); };
-      img.src = url;
+      img.onload = function () {
+        if (img.decode) img.decode().then(finish, finish); else finish();
+      };
+      img.onerror = function () { reject(new Error('img error')); };
+      img.src = src;
+    }), 15000, 'img timeout').then(function (v) { if (revoke) revoke(); return v; }, function (e) { if (revoke) revoke(); throw e; });
+  }
+  function decodeViaObjectUrl_(file, max) {
+    if (!window.URL || !URL.createObjectURL) return Promise.reject(new Error('no object url'));
+    var url = URL.createObjectURL(file);
+    return decodeViaImg_(url, max, function () { URL.revokeObjectURL(url); });
+  }
+  function decodeViaFileReader_(file, max) {
+    return withTimeout_(new Promise(function (resolve, reject) {
+      var fr = new FileReader();
+      fr.onload = function () { resolve(String(fr.result)); };
+      fr.onerror = function () { reject(new Error('read error')); };
+      fr.readAsDataURL(file);
+    }), 15000, 'reader timeout').then(function (dataUrl) { return decodeViaImg_(dataUrl, max); });
+  }
+  function resizeImage(file, max) {
+    var errs = [];
+    return decodeViaBitmap_(file, max).catch(function (e) { errs.push('bitmap:' + e.message); return decodeViaObjectUrl_(file, max); })
+      .catch(function (e) { errs.push('url:' + e.message); return decodeViaFileReader_(file, max); })
+      .catch(function (e) {
+        errs.push('reader:' + e.message);
+        var type = (file && file.type) || '未知格式';
+        var err = new Error('讀不到這張照片（' + type + '）。請再選一次，或改用「照片圖庫」裡的 JPG 照片');
+        err.detail = errs.join('；');
+        throw err;
+      });
+  }
+
+  function photoStatusHtml_(scope) {
+    var loading = scope === 'store' ? S.storePhotoLoading : S.photoLoading;
+    var err = scope === 'store' ? S.storePhotoError : S.photoError;
+    if (loading) return '<div class="banner info"><span class="spinner inline"></span> 讀取照片中…（iPhone 第一次可能要幾秒）</div>';
+    if (err) return '<div class="banner err">⚠️ ' + esc(err) + '</div>';
+    return '';
+  }
+  var photoSeq_ = { '': 0, store: 0 };
+  /** 選好照片：立刻清空 input（同一張再選也會觸發 change）、顯示讀取中、讀好才顯示預覽並開始辨識 */
+  function handlePhotoPicked_(input) {
+    var scope = input.id === 'storePhotoInput' ? 'store' : '';
+    var file = input.files && input.files[0];
+    try { input.value = ''; } catch (e) {}
+    if (!file) return;
+    if (scope === 'store' && !S.storeEdit) return;
+    var seq = ++photoSeq_[scope];
+    if (scope === 'store') { S.storePhotoLoading = true; S.storePhotoError = ''; }
+    else { S.photoLoading = true; S.photoError = ''; }
+    render();
+    resizeImage(file, 1600).then(function (p) {
+      if (seq !== photoSeq_[scope]) return; // 已經又選了別張
+      if (scope === 'store') {
+        S.storePhotoLoading = false;
+        if (!S.storeEdit) return;
+        S.storeEdit.photo = p; S.storeEdit.recognized = null; render(); storeExtract();
+      } else {
+        S.photoLoading = false; S.photo = p; render(); extract();
+      }
+    }).catch(function (e) {
+      if (seq !== photoSeq_[scope]) return;
+      if (scope === 'store') { S.storePhotoLoading = false; S.storePhotoError = e.message; }
+      else { S.photoLoading = false; S.photoError = e.message; }
+      render();
+      toast(e.message, 5000);
     });
   }
 
@@ -639,7 +732,7 @@
 
   function extract() {
     if (!S.photo || S.extracting) return;
-    S.extracting = true; startExtractProgress(); render();
+    S.extracting = true; S.extractError = ''; startExtractProgress(); render();
     api('extractMenu', { imageBase64: S.photo.base64, mimeType: 'image/jpeg' }).then(function (r) {
       stopExtractProgress();
       var res = r.result || {};
@@ -652,7 +745,7 @@
       if (!S.draft.phone && res.phone) S.draft.phone = res.phone;
       saveAdminDraft(); render();
       toast('辨識到 ' + (res.items || []).length + ' 個品項，請核對價格');
-    }).catch(function (e) { stopExtractProgress(); render(); toast(e.message, 5000); });
+    }).catch(function (e) { stopExtractProgress(); S.extractError = e.message; render(); toast('AI 辨識失敗，原因顯示在照片下方', 4000); });
   }
   function toDraftItems(items) {
     return (items || []).map(function (it) {
@@ -911,8 +1004,10 @@
       '<div class="label">店家電話（選填）</div><input class="txt" data-sfield="phone" inputmode="tel" maxlength="30" value="' + esc(e.phone) + '"></div>';
     h += '<div class="card"><h2>📷 用照片更新品項（選填）</h2>' +
       '<label class="btn block">拍新的菜單照片<input type="file" accept="image/*" id="storePhotoInput" hidden></label>' +
-      (e.photo ? '<img class="photo" src="' + e.photo.dataUrl + '" alt="菜單照片">' : '') +
-      (e.photo ? '<button class="btn block" data-act="storeExtract"' + (S.extracting ? ' disabled' : '') + '>' +
+      photoStatusHtml_('store') +
+      (e.photo && !S.storePhotoLoading ? '<img class="photo" src="' + e.photo.dataUrl + '" alt="菜單照片">' : '') +
+      (e.extractError ? '<div class="banner err detail">' + esc(e.extractError) + '</div>' : '') +
+      (e.photo && !S.storePhotoLoading ? '<button class="btn block" data-act="storeExtract"' + (S.extracting ? ' disabled' : '') + '>' +
         (S.extracting ? '<span class="spinner inline"></span> <span id="extractProgress">' + extractProgressText() + '</span>' : '🤖 用 AI 辨識這張照片') + '</button>' : '');
     if (e.recognized) {
       h += '<div class="banner warn">AI 辨識到 ' + e.recognized.length + ' 個品項：' +
@@ -945,7 +1040,7 @@
   function storeExtract() {
     var e = S.storeEdit;
     if (!e || !e.photo || S.extracting) return;
-    S.extracting = true; startExtractProgress(); render();
+    S.extracting = true; e.extractError = ''; startExtractProgress(); render();
     api('extractMenu', { imageBase64: e.photo.base64, mimeType: 'image/jpeg' }).then(function (r) {
       stopExtractProgress();
       var res = r.result || {};
@@ -953,7 +1048,7 @@
       if (!e.name && res.store) e.name = res.store;
       if (!e.phone && res.phone) e.phone = res.phone;
       saveStoreEdit(); render();
-    }).catch(function (err) { stopExtractProgress(); render(); toast(err.message, 5000); });
+    }).catch(function (err) { stopExtractProgress(); if (S.storeEdit) S.storeEdit.extractError = err.message; render(); toast('AI 辨識失敗，原因顯示在照片下方', 4000); });
   }
 
   function applyRecognized(mode) {
@@ -1123,12 +1218,8 @@
     } else if (t.id === 'payImageInput' && t.files && t.files[0] && S.payEdit) {
       compressPayImage(t.files[0]).then(function (d) { S.payEdit.image = d; S.payEdit.imageChanged = true; S.payEdit.removeImage = false; render(); })
         .catch(function (e) { toast(e.message, 5000); });
-    } else if (t.id === 'storePhotoInput' && t.files && t.files[0] && S.storeEdit) {
-      resizeImage(t.files[0], 1600).then(function (p) { S.storeEdit.photo = p; S.storeEdit.recognized = null; render(); storeExtract(); })
-        .catch(function (e) { toast(e.message, 4000); });
-    } else if (t.id === 'photoInput' && t.files && t.files[0]) {
-      resizeImage(t.files[0], 1600).then(function (p) { S.photo = p; render(); extract(); })
-        .catch(function (e) { toast(e.message, 4000); });
+    } else if (t.id === 'storePhotoInput' || t.id === 'photoInput') {
+      handlePhotoPicked_(t);
     } else if (t.id === 'sumMenu') {
       S.sumMenuId = t.value; S.sum = null; loadSummary();
     }
