@@ -106,6 +106,51 @@ function orderOptions_(opts) {
   return base.concat(extra);
 }
 
+/**
+ * 飲料判斷（沒有 isDrink 標記的舊菜單／舊常用店家用這個猜）。
+ * 先排除容易誤判的食物（茶葉蛋、奶油、烏龍麵、冬瓜排骨…），再看品名或分類有沒有飲料關鍵字。
+ */
+var DRINK_NOT_RE_ = /茶葉蛋|茶葉|茶香|茶燻|茶油|茶鵝|茶鴨|茶凍|奶油|奶酥|奶皇|奶黃|奶酪|焗烤|起司|烏龍麵|冬瓜(?![茶露檸])|美式(?!咖啡)(?![\s（(]*(冰|熱)?$)/;
+var DRINK_WORD_RE_ = /茶|拿鐵|咖啡|美式|卡布|摩卡|可可|果汁|汽水|可樂|冬瓜|多多|多綠|冰沙|豆漿|米漿|珍奶|珍珠奶|鮮奶|奶昔|優酪|優格|養樂多|思慕昔|檸檬汁|柳橙汁|氣泡|飲品|飲料|雪碧|紅茶|綠茶|烏龍/;
+var DRINK_CAT_RE_ = /飲|茶|咖啡|果汁|冰品|手搖/;
+
+function guessDrink_(name, category) {
+  var n = cleanText_(name), c = cleanText_(category);
+  if (DRINK_CAT_RE_.test(c) && !/湯|甜點/.test(c)) return true;
+  if (!n) return false;
+  if (DRINK_NOT_RE_.test(n)) return false;
+  return DRINK_WORD_RE_.test(n);
+}
+
+/** 這個品項是不是飲料：有明確標記（管理員或 AI 設定）就用標記，沒有就用關鍵字猜 */
+function isDrinkItem_(it) {
+  if (!it) return false;
+  if (it.isDrink === true || it.isDrink === false) return it.isDrink;
+  return guessDrink_(it.name, it.category);
+}
+
+/** 把 true/false/'true'/'false'/1/0 轉成布林；其他（沒填）回傳 null */
+function toBoolOrNull_(v) {
+  if (v === true || v === false) return v;
+  if (v === 1 || v === '1') return true;
+  if (v === 0 || v === '0') return false;
+  if (typeof v === 'string') {
+    var t = v.trim().toLowerCase();
+    if (t === 'true' || t === 'yes') return true;
+    if (t === 'false' || t === 'no') return false;
+  }
+  return null;
+}
+
+var DRINK_SWEET_ = ['無糖', '微糖（3分）', '半糖', '少糖（7分）', '全糖'];
+var DRINK_ICE_ = ['去冰', '微冰', '少冰', '正常冰'];
+
+/** 甜度／冰塊：只接受清單裡的值，空白或看不懂的值當成沒選 */
+function cleanDrinkChoice_(v, list) {
+  var t = cleanText_(v, 20);
+  return list.indexOf(t) >= 0 ? t : '';
+}
+
 /** 整理菜單品項，重新編號 id（i1, i2, ...）。發布後菜單就不再修改，所以 id 穩定。 */
 function normalizeItems_(items) {
   var out = [];
@@ -127,13 +172,17 @@ function normalizeItems_(items) {
     var seen = {};
     options = options.filter(function (o) { if (seen[o.name]) return false; seen[o.name] = 1; return true; });
     options = orderOptions_(options);
-    out.push({
+    var item = {
       id: 'i' + (out.length + 1),
       name: name,
       price: toPrice_(it.price),
       category: cleanText_(it.category, 30),
       options: options
-    });
+    };
+    // isDrink：只有明確設定（true/false）才存；沒設定的舊資料由 isDrinkItem_ 用關鍵字判斷
+    var drink = toBoolOrNull_(it.isDrink);
+    if (drink !== null) item.isDrink = drink;
+    out.push(item);
   });
   return out;
 }
@@ -156,8 +205,12 @@ function sanitizeLines_(lines, items) {
     var resolved = resolveOption_(it, l.option);
     var option = resolved.option, add = resolved.add;
     var note = cleanText_(l.note, 60);
+    // 飲料的甜度／冰塊：只有飲料品項才保留；不是清單裡的值就當成沒選
+    var drink = isDrinkItem_(it);
+    var sweet = drink ? cleanDrinkChoice_(l.sweet, DRINK_SWEET_) : '';
+    var ice = drink ? cleanDrinkChoice_(l.ice, DRINK_ICE_) : '';
     var unit = (it.price || 0) + add;
-    var key = it.id + '|' + option + '|' + note;
+    var key = it.id + '|' + option + '|' + note + '|' + sweet + '|' + ice;
     if (merged[key]) {
       merged[key].qty += qty;
       merged[key].subtotal = merged[key].qty * merged[key].unitPrice;
@@ -166,6 +219,8 @@ function sanitizeLines_(lines, items) {
         itemId: it.id, name: it.name, option: option, unitPrice: unit,
         qty: qty, note: note, subtotal: unit * qty, priceUnknown: it.price === null
       };
+      if (sweet) merged[key].sweet = sweet;
+      if (ice) merged[key].ice = ice;
       out.push(merged[key]);
     }
   });
@@ -235,8 +290,14 @@ function buildUnpaidText_(menu, summary) {
   return t;
 }
 
+/** 一行訂單的名稱：品名（規格） 甜度 冰塊，例如「珍珠奶茶（大） 半糖 少冰」 */
 function lineLabel_(l) {
-  return l.name + (l.option ? '（' + l.option + '）' : '');
+  return l.name + (l.option ? '（' + l.option + '）' : '') + (l.sweet ? ' ' + l.sweet : '') + (l.ice ? ' ' + l.ice : '');
+}
+
+/** 飲料客製（甜度、冰塊）的文字，例如「半糖 少冰」 */
+function drinkText_(l) {
+  return [l && l.sweet, l && l.ice].filter(function (x) { return x; }).join(' ');
 }
 
 /**
@@ -252,7 +313,7 @@ function computeSummary_(menuItems, orders) {
     .forEach(function (o) {
       var amt = 0;
       (o.lines || []).forEach(function (l) {
-        var key = l.itemId + '|' + (l.option || '');
+        var key = l.itemId + '|' + (l.option || '') + '|' + (l.sweet || '') + '|' + (l.ice || '');
         var g = groups[key];
         if (!g) {
           g = groups[key] = {
@@ -284,7 +345,7 @@ function computeSummary_(menuItems, orders) {
     });
   list.sort(function (a, b) {
     if (a._order !== b._order) return a._order - b._order;
-    return a.option < b.option ? -1 : (a.option > b.option ? 1 : 0);
+    return a.label < b.label ? -1 : (a.label > b.label ? 1 : 0);
   });
   list.forEach(function (g) {
     delete g._n; delete g._order;
@@ -450,6 +511,7 @@ if (typeof module !== 'undefined' && module.exports) {
     payStatusOf_: payStatusOf_, validatePayImage_: validatePayImage_, splitChunks_: splitChunks_, cleanPayInput_: cleanPayInput_,
     buildUnpaidText_: buildUnpaidText_,
     parseGeminiJson_: parseGeminiJson_, lineLabel_: lineLabel_, defaultOption_: defaultOption_, hasStandardOption_: hasStandardOption_,
+    isDrinkItem_: isDrinkItem_, guessDrink_: guessDrink_, drinkText_: drinkText_, DRINK_SWEET_: DRINK_SWEET_, DRINK_ICE_: DRINK_ICE_,
     resolveOption_: resolveOption_, findJsonCandidates_: findJsonCandidates_
   };
 }

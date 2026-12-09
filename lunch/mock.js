@@ -13,7 +13,9 @@
     { name: '貢丸湯', price: 30, category: '湯品' },
     { name: '味噌湯', price: 25, category: '湯品' },
     { name: '古早味紅茶', price: 25, category: '飲料', options: [{ name: '無糖', add: 0 }, { name: '微糖', add: 0 }] },
-    { name: '特選牛雙寶', price: 178, category: '主廚推薦', options: [{ name: '麵', add: 0 }, { name: '粄條', add: 0 }, { name: '手工麵疙瘩', add: 10 }] }
+    { name: '特選牛雙寶', price: 178, category: '主廚推薦', options: [{ name: '麵', add: 0 }, { name: '粄條', add: 0 }, { name: '手工麵疙瘩', add: 10 }] },
+    { name: '珍珠奶茶', price: 45, category: '飲料' },
+    { name: '茶葉蛋', price: 15, category: '小菜' }
   ]);
   var me = { userId: 'Umock000000000000000000000000me', name: '柏全', picture: '' };
   var state = {

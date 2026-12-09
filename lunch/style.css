@@ -127,3 +127,7 @@ pre.calltext{white-space:pre-wrap;background:#f6f7f9;border-radius:10px;padding:
 .person2 .nm{font-weight:700;font-size:15px}
 .person2 .btn{flex:none;margin-top:2px}
 textarea.txt{resize:vertical}
+.req{color:var(--red);font-weight:400;font-size:13px}
+.drinktag{color:#0b6fa4;font-weight:600}
+.drinkchk{display:flex;align-items:center;gap:6px;margin-top:6px;font-size:14px;color:#444}
+.drinkchk input{width:18px;height:18px;margin:0}
