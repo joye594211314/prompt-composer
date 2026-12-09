@@ -176,6 +176,65 @@ function sanitizeLines_(lines, items) {
   return { lines: out, amount: amount };
 }
 
+/**
+ * 付款狀態：
+ *   confirmed 管理員已確認收款（Orders 的 paid 欄 = TRUE，舊資料也是這個意思）
+ *   claimed   本人按了「我付了」，等管理員確認（claimedAt 有時間）
+ *   unpaid    未付
+ */
+function payStatusOf_(o) {
+  if (o && (o.paid === true || String(o.paid).toUpperCase() === 'TRUE')) return 'confirmed';
+  if (o && Number(o.claimedAt) > 0) return 'claimed';
+  return 'unpaid';
+}
+
+var PAY_IMAGE_CHUNK = 45000;      // 試算表一格最多 50000 字，留一點空間
+var PAY_IMAGE_MAX_CHUNKS = 3;     // 一張圖最多 135000 字（約 100KB）
+var PAY_MAX_METHODS = 6;
+
+/** 驗證收款圖片（data URL）。回傳整理過的字串；不合格丟錯誤 */
+function validatePayImage_(dataUrl) {
+  var s = String(dataUrl || '');
+  var m = s.match(/^data:image\/(jpeg|png|webp);base64,([A-Za-z0-9+\/=]+)$/);
+  if (!m) throw new Error('圖片格式不對，請選 JPG、PNG 或 WebP 圖片');
+  if (s.length > PAY_IMAGE_CHUNK * PAY_IMAGE_MAX_CHUNKS) throw new Error('圖片太大了，請用小一點的圖（網頁會自動縮小，若還是太大請裁切成只剩 QR code）');
+  return s;
+}
+
+/** 把長字串切成每段最多 n 字 */
+function splitChunks_(s, n) {
+  var out = [];
+  for (var i = 0; i < s.length; i += n) out.push(s.slice(i, i + n));
+  return out;
+}
+
+/** 整理收款方式（店名、備註、圖片是否存在），不含圖片資料 */
+function cleanPayInput_(req) {
+  var label = cleanText_(req && req.label, 20);
+  if (!label) throw new Error('請填收款方式的名稱，例如「LINE Pay」');
+  // 備註保留換行（銀行帳號常常分行寫）
+  var note = String((req && req.note) || '').replace(/\r/g, '').split('\n').map(function (x) { return x.replace(/[ \t]+/g, ' ').trim(); })
+    .filter(function (x) { return x; }).join('\n').slice(0, 300);
+  return { label: label, note: note };
+}
+
+/** 給「還沒付款」名單用的分享文字（只列管理員還沒確認的人） */
+function buildUnpaidText_(menu, summary) {
+  var none = summary.people.filter(function (p) { return p.payStatus === 'unpaid'; });
+  var claimed = summary.people.filter(function (p) { return p.payStatus === 'claimed'; });
+  var t = '【' + (menu.store || '訂餐') + '】' + formatDate_(menu.cutoff || Date.now()) + ' 付款提醒';
+  if (!none.length && !claimed.length) return t + '\n🎉 大家都付清了，謝謝！';
+  if (none.length) {
+    t += '\n\n💸 還沒付款（' + none.length + ' 人）';
+    none.forEach(function (p) { t += '\n・' + p.name + ' $' + p.amount; });
+  }
+  if (claimed.length) {
+    t += '\n\n🕓 已說付了、等我確認（' + claimed.length + ' 人）';
+    claimed.forEach(function (p) { t += '\n・' + p.name + ' $' + p.amount; });
+  }
+  return t;
+}
+
 function lineLabel_(l) {
   return l.name + (l.option ? '（' + l.option + '）' : '');
 }
@@ -188,7 +247,7 @@ function computeSummary_(menuItems, orders) {
   var idx = {};
   (menuItems || []).forEach(function (it, i) { idx[it.id] = i; });
   var groups = {}, list = [], people = [];
-  var grand = 0, qtyAll = 0, paidTotal = 0, unknown = false;
+  var grand = 0, qtyAll = 0, paidTotal = 0, claimedTotal = 0, unknown = false;
   (orders || []).slice().sort(function (a, b) { return (a.updatedAt || 0) - (b.updatedAt || 0); })
     .forEach(function (o) {
       var amt = 0;
@@ -214,9 +273,14 @@ function computeSummary_(menuItems, orders) {
         qtyAll += l.qty;
         if (l.priceUnknown) unknown = true;
       });
-      people.push({ userId: o.userId, name: o.name, lines: o.lines || [], amount: amt, paid: !!o.paid, updatedAt: o.updatedAt || 0 });
+      var ps = payStatusOf_(o);
+      people.push({
+        userId: o.userId, name: o.name, lines: o.lines || [], amount: amt, paid: ps === 'confirmed', payStatus: ps,
+        claimedAt: Number(o.claimedAt) || 0, confirmedAt: Number(o.confirmedAt) || 0, updatedAt: o.updatedAt || 0
+      });
       grand += amt;
-      if (o.paid) paidTotal += amt;
+      if (ps === 'confirmed') paidTotal += amt;
+      else if (ps === 'claimed') claimedTotal += amt;
     });
   list.sort(function (a, b) {
     if (a._order !== b._order) return a._order - b._order;
@@ -235,7 +299,11 @@ function computeSummary_(menuItems, orders) {
   return {
     items: list, people: people, grandTotal: grand, totalQty: qtyAll,
     personCount: people.length, paidTotal: paidTotal, unpaidTotal: grand - paidTotal,
-    paidCount: people.filter(function (p) { return p.paid; }).length,
+    paidCount: people.filter(function (p) { return p.payStatus === 'confirmed'; }).length,
+    // 付款三種狀態：已確認 / 自稱已付（待確認）/ 未付。unpaidTotal = 還沒確認收到的總額（含自稱已付）
+    confirmedTotal: paidTotal, claimedTotal: claimedTotal, noneTotal: grand - paidTotal - claimedTotal,
+    claimedCount: people.filter(function (p) { return p.payStatus === 'claimed'; }).length,
+    noneCount: people.filter(function (p) { return p.payStatus === 'unpaid'; }).length,
     hasUnknownPrice: unknown
   };
 }
@@ -264,9 +332,9 @@ function buildCallText_(menu, summary) {
 /** 管理員在群組輸入「統計」時回覆的文字 */
 function buildStatsText_(menu, summary, isOpen) {
   var t = buildCallText_(menu, summary);
-  t += '\n\n📋 每人明細（' + summary.personCount + ' 人，已付 ' + summary.paidCount + ' 人）';
+  t += '\n\n📋 每人明細（' + summary.personCount + ' 人，已確認 ' + summary.paidCount + ' 人' + (summary.claimedCount ? '，自稱已付 ' + summary.claimedCount + ' 人' : '') + '）';
   summary.people.forEach(function (p) {
-    t += '\n' + (p.paid ? '✅ ' : '⬜ ') + p.name + ' $' + p.amount + '：' +
+    t += '\n' + (p.payStatus === 'confirmed' ? '✅ ' : (p.payStatus === 'claimed' ? '🟡 ' : '⬜ ')) + p.name + ' $' + p.amount + '：' +
       p.lines.map(function (l) { return lineLabel_(l) + '×' + l.qty + (l.note ? '(' + l.note + ')' : ''); }).join('、');
   });
   t += '\n\n狀態：' + (isOpen ? '開放點餐中，' + formatTime_(menu.cutoff) + ' 截止' : '已截止');
@@ -379,6 +447,8 @@ if (typeof module !== 'undefined' && module.exports) {
     normalizeItems_: normalizeItems_, sanitizeLines_: sanitizeLines_, computeSummary_: computeSummary_,
     buildCallText_: buildCallText_, buildStatsText_: buildStatsText_, parseCutoff_: parseCutoff_,
     formatTime_: formatTime_, formatDate_: formatDate_, toLocalInput_: toLocalInput_, menuIsOpen_: menuIsOpen_,
+    payStatusOf_: payStatusOf_, validatePayImage_: validatePayImage_, splitChunks_: splitChunks_, cleanPayInput_: cleanPayInput_,
+    buildUnpaidText_: buildUnpaidText_,
     parseGeminiJson_: parseGeminiJson_, lineLabel_: lineLabel_, defaultOption_: defaultOption_, hasStandardOption_: hasStandardOption_,
     resolveOption_: resolveOption_, findJsonCandidates_: findJsonCandidates_
   };

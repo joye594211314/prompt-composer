@@ -28,12 +28,33 @@
       { storeId: 's2', name: '阿嬤的家常麵館', phone: '02-2567-8901', items: normalizeItems_([{ name: '炸醬麵', price: 70, category: '麵類', options: [{ name: '大', add: 15 }] }, { name: '酸辣湯餃', price: 85, category: '水餃' }]), createdAt: now - 86400e3 * 9, updatedAt: now - 86400e3 * 9 }
     ]
   };
-  function addOrder(uid, name, lines, paid, t) {
+  function addOrder(uid, name, lines, paid, t, claimedAt) {
     var r = sanitizeLines_(lines, sampleItems);
-    state.orders.push({ menuId: 'mdemo', userId: uid, name: name, lines: r.lines, amount: r.amount, paid: paid, updatedAt: now - t });
+    state.orders.push({ menuId: 'mdemo', userId: uid, name: name, lines: r.lines, amount: r.amount, paid: paid, updatedAt: now - t,
+      claimedAt: claimedAt || 0, confirmedAt: paid ? now - 600e3 : 0 });
   }
+  // 假的 QR code 圖片（只是示意，不能掃）
+  function fakeQr(color, seed) {
+    var c = document.createElement('canvas'); c.width = c.height = 240;
+    var x = c.getContext('2d'); x.fillStyle = '#fff'; x.fillRect(0, 0, 240, 240); x.fillStyle = color;
+    var n = 25, u = 240 / (n + 2), r = seed;
+    function rnd() { r = (r * 9301 + 49297) % 233280; return r / 233280; }
+    for (var i = 0; i < n; i++) for (var j = 0; j < n; j++) {
+      var inFinder = (i < 8 && j < 8) || (i < 8 && j >= n - 8) || (i >= n - 8 && j < 8);
+      if (!inFinder && rnd() > 0.5) x.fillRect((i + 1) * u, (j + 1) * u, u, u);
+    }
+    [[0, 0], [0, n - 7], [n - 7, 0]].forEach(function (p) {
+      x.fillRect((p[0] + 1) * u, (p[1] + 1) * u, 7 * u, 7 * u); x.fillStyle = '#fff'; x.fillRect((p[0] + 2) * u, (p[1] + 2) * u, 5 * u, 5 * u);
+      x.fillStyle = color; x.fillRect((p[0] + 3) * u, (p[1] + 3) * u, 3 * u, 3 * u);
+    });
+    return c.toDataURL('image/png');
+  }
+  state.pays = [
+    { payId: 'p1', label: 'LINE Pay', note: '', image: fakeQr('#06a13d', 7), createdAt: now - 3e6, updatedAt: now - 3e6 },
+    { payId: 'p2', label: '玉山銀行轉帳', note: '玉山銀行 808\n帳號 0123-456-789012', image: '', createdAt: now - 2e6, updatedAt: now - 2e6 }
+  ];
   addOrder('U1', '小美', [{ itemId: 'i1', qty: 1, note: '不要香菜' }, { itemId: 'i10', option: '微糖', qty: 1 }], false, 3000e3);
-  addOrder('U2', '阿明', [{ itemId: 'i2', qty: 1, note: '少飯' }, { itemId: 'i2', qty: 1 }, { itemId: 'i8', qty: 1 }], false, 2500e3);
+  addOrder('U2', '阿明', [{ itemId: 'i2', qty: 1, note: '少飯' }, { itemId: 'i2', qty: 1 }, { itemId: 'i8', qty: 1 }], false, 2500e3, now - 900e3);
   addOrder('U3', '王經理', [{ itemId: 'i6', option: '大碗', qty: 1, note: '不要辣' }], true, 2000e3);
   addOrder('U4', '佳玲', [{ itemId: 'i1', qty: 2, note: '不要香菜' }, { itemId: 'i5', qty: 1 }], false, 1000e3);
   addOrder('U5', '志豪', [{ itemId: 'i1', option: '大', qty: 1 }, { itemId: 'i9', qty: 1 }], true, 500e3);
@@ -49,7 +70,7 @@
   }
   function mine(m) {
     var o = m && state.orders.filter(function (o) { return o.menuId === m.menuId && o.userId === me.userId; })[0];
-    return o ? { lines: o.lines, amount: o.amount, updatedAt: o.updatedAt, paid: o.paid } : null;
+    return o ? { lines: o.lines, amount: o.amount, updatedAt: o.updatedAt, paid: o.paid, claimedAt: o.claimedAt || 0, confirmedAt: o.confirmedAt || 0, payStatus: payStatusOf_(o) } : null;
   }
   var handlers = {
     me: function () { return { user: me, isAdmin: true }; },
@@ -58,8 +79,11 @@
       var m = byId(d.menuId);
       if (!menuIsOpen_(m, Date.now())) throw new Error('已經截止囉，不能再修改。');
       var r = sanitizeLines_(d.lines, m.items);
+      var old = state.orders.filter(function (o) { return o.menuId === m.menuId && o.userId === me.userId; })[0];
+      var keep = old && old.amount === r.amount;
       state.orders = state.orders.filter(function (o) { return !(o.menuId === m.menuId && o.userId === me.userId); });
-      if (r.lines.length) state.orders.push({ menuId: m.menuId, userId: me.userId, name: me.name, lines: r.lines, amount: r.amount, paid: false, updatedAt: Date.now() });
+      if (r.lines.length) state.orders.push({ menuId: m.menuId, userId: me.userId, name: me.name, lines: r.lines, amount: r.amount,
+        paid: keep ? old.paid : false, claimedAt: keep ? old.claimedAt : 0, confirmedAt: keep ? old.confirmedAt : 0, updatedAt: Date.now() });
       return { myOrder: mine(m) };
     },
     cancelOrder: function (d) { return handlers.saveOrder({ menuId: d.menuId, lines: [] }); },
@@ -95,8 +119,27 @@
       return { menu: pub(m), summary: s, callText: buildCallText_(m, s) };
     },
     setPaid: function (d) {
-      state.orders.forEach(function (o) { if (o.menuId === d.menuId && o.userId === d.userId) o.paid = !!d.paid; });
+      state.orders.forEach(function (o) { if (o.menuId === d.menuId && o.userId === d.userId) { o.paid = !!d.paid; o.confirmedAt = d.paid ? Date.now() : 0; } });
       return {};
+    },
+    getPayInfo: function () { return { methods: state.pays }; },
+    savePayMethod: function (d) {
+      var label = cleanText_(d.label, 20);
+      if (!label) throw new Error('請填收款方式的名稱，例如「LINE Pay」');
+      var t = d.payId ? state.pays.filter(function (x) { return x.payId === d.payId; })[0] : null;
+      var image = d.imageData || (t && !d.removeImage ? t.image : '');
+      if (!image && !cleanText_(d.note)) throw new Error('請至少上傳一張收款圖片，或填寫備註（例如銀行帳號）');
+      if (t) { t.label = label; t.note = d.note || ''; t.image = image; t.updatedAt = Date.now(); }
+      else state.pays.push({ payId: 'p' + Date.now().toString(36), label: label, note: d.note || '', image: image, createdAt: Date.now(), updatedAt: Date.now() });
+      return { methods: state.pays };
+    },
+    deletePayMethod: function (d) { state.pays = state.pays.filter(function (x) { return x.payId !== d.payId; }); return { methods: state.pays }; },
+    claimPaid: function (d) {
+      var o = state.orders.filter(function (x) { return x.menuId === d.menuId && x.userId === me.userId; })[0];
+      if (!o) throw new Error('你在這份菜單還沒有訂單');
+      if (d.claimed === false) { if (o.paid) throw new Error('管理員已經確認收款了，不能取消。'); o.claimedAt = 0; }
+      else if (!o.paid && !o.claimedAt) o.claimedAt = Date.now();
+      return { myOrder: mine(byId(d.menuId)) };
     },
     listMenus: function () {
       return { menus: state.menus.slice().sort(function (a, b) { return b.createdAt - a.createdAt; }).map(function (m) {
