@@ -133,5 +133,8 @@ textarea.txt{resize:vertical}
 .drinkchk input{width:18px;height:18px;margin:0}
 .banner.info{background:#e8f1fd;color:#1d4f91}
 .banner.detail,.banner.err.detail{white-space:pre-line;word-break:break-all;margin-top:8px;font-size:13px}
-.filepersist{position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0}
+.filepersist{position:fixed;left:0;top:0;width:1px;height:1px;opacity:0.01;pointer-events:none;border:0;padding:0;margin:0}
 .ver{font-size:12px;margin-top:6px}
+.dbg{margin-top:10px;border:1px dashed #bbb;border-radius:10px;padding:6px 8px;background:#fafafa}
+.dbg summary{font-size:13px;color:#555;cursor:pointer}
+.dbglog{max-height:260px;overflow:auto;white-space:pre-wrap;word-break:break-all;font-size:11px;line-height:1.35;background:#fff;border:1px solid #eee;padding:6px;margin:0}

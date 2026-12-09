@@ -7,6 +7,58 @@
   var $app = document.getElementById('app');
   var $sheet = document.getElementById('sheet');
 
+
+  var APP_BUILD = '20261209-2130';
+  var pickerPending_ = false;
+
+  /* ---------------- 除錯紀錄（給 iPhone 拍照問題用） ---------------- */
+  var DBG_KEY = 'lunch_debug_log';
+  var DBG = [];
+  try { DBG = JSON.parse(sessionStorage.getItem(DBG_KEY) || '[]') || []; } catch (e) { DBG = []; }
+  function dbgTime_() {
+    var d = new Date();
+    function p(n, w) { n = String(n); while (n.length < (w || 2)) n = '0' + n; return n; }
+    return p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds()) + '.' + p(d.getMilliseconds(), 3);
+  }
+  function dbg_(msg) {
+    DBG.push(dbgTime_() + ' ' + msg);
+    if (DBG.length > 250) DBG = DBG.slice(-250);
+    try { sessionStorage.setItem(DBG_KEY, JSON.stringify(DBG)); } catch (e) {}
+    var el = document.getElementById('dbgLog');
+    if (el) { el.textContent = DBG.join('\n'); el.scrollTop = el.scrollHeight; }
+  }
+  function dbgFile_(f) {
+    if (!f) return '（沒有檔案）';
+    return (f.name || '?') + ' type=' + (f.type || '?') + ' size=' + Math.round((f.size || 0) / 1024) + 'KB';
+  }
+  function debugPanelHtml_() {
+    return '<details class="dbg" open><summary>🐞 除錯紀錄（拍照沒反應時請截這塊）</summary>' +
+      '<div class="row" style="margin:6px 0"><button class="btn sm" data-act="dbgCopy">複製紀錄</button>' +
+      '<button class="btn sm" data-act="dbgClear">清除</button></div>' +
+      '<pre class="dbglog" id="dbgLog">' + esc(DBG.join('\n')) + '</pre></details>';
+  }
+  // 這次載入是不是重新載入
+  (function () {
+    var nav = '';
+    try { var e = performance.getEntriesByType && performance.getEntriesByType('navigation')[0]; nav = e ? e.type : ''; } catch (e) {}
+    var loads = 0;
+    try { loads = Number(sessionStorage.getItem('lunch_loads') || 0) + 1; sessionStorage.setItem('lunch_loads', String(loads)); } catch (e) {}
+    dbg_('=== 頁面載入 #' + loads + ' navigation=' + (nav || '?') + ' 版本 ' + APP_BUILD + ' UA=' + navigator.userAgent.slice(0, 120));
+  })();
+  window.addEventListener('error', function (e) { dbg_('JS 錯誤：' + (e.message || '') + ' @' + (e.filename || '').split('/').pop() + ':' + (e.lineno || '')); });
+  window.addEventListener('unhandledrejection', function (e) { dbg_('未處理的 Promise 錯誤：' + ((e.reason && e.reason.message) || e.reason)); });
+  ['visibilitychange', 'pageshow', 'pagehide', 'focus', 'blur'].forEach(function (n) {
+    var tgt = (n === 'visibilitychange') ? document : window;
+    tgt.addEventListener(n, function () {
+      var fl = ['photoInput', 'storePhotoInput'].map(function (id) { var el = document.getElementById(id); return id + '.files=' + (el && el.files ? el.files.length : '?'); }).join(' ');
+      dbg_('事件 ' + n + (n === 'visibilitychange' ? '(' + document.visibilityState + ')' : '') + ' ' + fl);
+    });
+  });
+  document.addEventListener('click', function (ev) {
+    var lab = ev.target.closest && ev.target.closest('label[for=photoInput],label[for=storePhotoInput],label[for=payImageInput]');
+    if (lab) { pickerPending_ = true; dbg_('點了照片按鈕 → ' + lab.getAttribute('for')); }
+  }, true);
+
   var S = {
     user: null, isAdmin: false, menu: null, myOrder: null,
     cart: [], dirty: false, saving: false,
@@ -164,7 +216,10 @@
   }
 
   /* ---------------- 畫面 ---------------- */
+  var renderCount_ = 0;
   function render() {
+    renderCount_++;
+    if (pickerPending_) dbg_('render #' + renderCount_ + '（照片選擇器可能還開著）');
     document.querySelectorAll('#tabs button').forEach(function (b) { b.classList.toggle('active', b.dataset.tab === S.tab); });
     var old = document.getElementById('bottombar');
     if (old) old.remove();
@@ -231,7 +286,6 @@
     if (params.get('demo') === 'cart' && !S._demoShown) { S._demoShown = true; openCart(); }
   }
 
-  var APP_BUILD = '20261209-2121';
   function myIdLink() {
     return '<p class="muted small" style="text-align:center;margin-top:24px"><a href="#" data-act="myid" style="color:inherit">複製我的 LINE userId（設定管理員用）</a></p>' +
       '<p class="muted ver" style="text-align:center">版本 ' + APP_BUILD + '</p>';
@@ -528,7 +582,8 @@
       (S.extractError ? '<div class="banner err detail">' + esc(S.extractError) + '</div>' : '') +
       (S.photo && !S.photoLoading ? '<button class="btn block" data-act="extract"' + (S.extracting ? ' disabled' : '') + '>' +
         (S.extracting ? '<span class="spinner inline"></span> <span id="extractProgress">' + extractProgressText() + '</span>' : '🤖 用 AI 辨識這張照片') + '</button>' : '') +
-      '<p class="muted small">照片會先在手機上縮小再上傳。AI 可能會看錯，請務必核對下面的品項和價格。</p></div>';
+      '<p class="muted small">照片會先在手機上縮小再上傳。AI 可能會看錯，請務必核對下面的品項和價格。</p>' +
+      debugPanelHtml_() + '</div>';
 
     h += itemsEditorHtml_(d.items, '');
     h += '<div class="card"><h2>③ 店家與截止時間</h2>' +
@@ -667,12 +722,26 @@
       fr.readAsDataURL(file);
     }), 15000, 'reader timeout').then(function (dataUrl) { return decodeViaImg_(dataUrl, max); });
   }
+  /** 把 File 內容複製成新的 Blob，避免之後清空 input 導致原檔失效 */
+  function snapshotFile_(file) {
+    if (!file.arrayBuffer) return Promise.resolve(file);
+    return withTimeout_(file.arrayBuffer(), 20000, '讀取照片內容逾時').then(function (buf) {
+      dbg_('照片內容已複製到記憶體 ' + Math.round(buf.byteLength / 1024) + 'KB');
+      return new Blob([buf], { type: file.type || 'image/jpeg' });
+    }).catch(function (e) { dbg_('複製照片內容失敗，改用原檔：' + e.message); return file; });
+  }
+
   function resizeImage(file, max) {
     var errs = [];
-    return decodeViaBitmap_(file, max).catch(function (e) { errs.push('bitmap:' + e.message); return decodeViaObjectUrl_(file, max); })
-      .catch(function (e) { errs.push('url:' + e.message); return decodeViaFileReader_(file, max); })
+    dbg_('解碼開始：' + dbgFile_(file));
+    return decodeViaBitmap_(file, max).then(function (v) { dbg_('解碼成功（createImageBitmap）'); return v; })
+      .catch(function (e) { errs.push('bitmap:' + e.message); dbg_('createImageBitmap 失敗：' + e.message + ' → 改用 blob 網址'); return decodeViaObjectUrl_(file, max); })
+      .then(function (v) { if (!errs.length) return v; dbg_('解碼成功（blob 網址）'); return v; })
+      .catch(function (e) { errs.push('url:' + e.message); dbg_('blob 網址失敗：' + e.message + ' → 改用 FileReader'); return decodeViaFileReader_(file, max); })
+      .then(function (v) { if (errs.length === 2) dbg_('解碼成功（FileReader）'); return v; })
       .catch(function (e) {
         errs.push('reader:' + e.message);
+        dbg_('三種解碼都失敗：' + errs.join('；'));
         var type = (file && file.type) || '未知格式';
         var err = new Error('讀不到這張照片（' + type + '）。請再選一次，或改用「照片圖庫」裡的 JPG 照片');
         err.detail = errs.join('；');
@@ -696,16 +765,22 @@
     if (!file) return;
     // 同一個檔案可能同時收到 change、input、回到頁面檢查，只處理一次
     var sig = input.id + '|' + file.name + '|' + file.size + '|' + file.lastModified;
-    if (sig === lastPhotoSig_ && Date.now() - lastPhotoSigAt_ < 8000) return;
+    if (sig === lastPhotoSig_ && Date.now() - lastPhotoSigAt_ < 8000) { dbg_('同一個檔案重複通知，略過'); return; }
     lastPhotoSig_ = sig; lastPhotoSigAt_ = Date.now();
-    try { input.value = ''; } catch (e) {}
+    pickerPending_ = false;
+    dbg_('收到照片：' + input.id + ' files=' + input.files.length + ' ' + dbgFile_(file));
     if (scope === 'store' && !S.storeEdit) return;
     var seq = ++photoSeq_[scope];
     if (scope === 'store') { S.storePhotoLoading = true; S.storePhotoError = ''; }
     else { S.photoLoading = true; S.photoError = ''; }
     render();
-    resizeImage(file, 1600).then(function (p) {
-      if (seq !== photoSeq_[scope]) return; // 已經又選了別張
+    // 先把照片內容複製到記憶體，再清空欄位：清空 input 在某些 iOS 版本會讓原本的 File 失效
+    snapshotFile_(file).then(function (safeFile) {
+      try { input.value = ''; } catch (e) {}
+      return resizeImage(safeFile, 1600);
+    }).then(function (p) {
+      if (seq !== photoSeq_[scope]) { dbg_('已經又選了別張，丟棄這張的結果'); return; }
+      dbg_('預覽準備好，大小 ' + Math.round(p.dataUrl.length / 1024) + 'KB（文字）');
       if (scope === 'store') {
         S.storePhotoLoading = false;
         if (!S.storeEdit) return;
@@ -715,6 +790,7 @@
       }
     }).catch(function (e) {
       if (seq !== photoSeq_[scope]) return;
+      dbg_('處理照片失敗：' + e.message + (e.detail ? '（' + e.detail + '）' : ''));
       if (scope === 'store') { S.storePhotoLoading = false; S.storePhotoError = e.message; }
       else { S.photoLoading = false; S.photoError = e.message; }
       lastPhotoSig_ = ''; // 讀失敗的話，同一張再選一次還可以再試
@@ -1016,6 +1092,7 @@
       photoStatusHtml_('store') +
       (e.photo && !S.storePhotoLoading ? '<img class="photo" src="' + e.photo.dataUrl + '" alt="菜單照片">' : '') +
       (e.extractError ? '<div class="banner err detail">' + esc(e.extractError) + '</div>' : '') +
+      debugPanelHtml_() +
       (e.photo && !S.storePhotoLoading ? '<button class="btn block" data-act="storeExtract"' + (S.extracting ? ' disabled' : '') + '>' +
         (S.extracting ? '<span class="spinner inline"></span> <span id="extractProgress">' + extractProgressText() + '</span>' : '🤖 用 AI 辨識這張照片') + '</button>' : '');
     if (e.recognized) {
@@ -1155,6 +1232,8 @@
         if (S.adminView === 'summary') loadSummary(); else render();
         break;
       case 'extract': extract(); break;
+      case 'dbgCopy': copyText(DBG.join('\n')); break;
+      case 'dbgClear': DBG = []; try { sessionStorage.removeItem(DBG_KEY); } catch (e) {} render(); break;
       case 'addItem': { var tg = editTarget_(el.dataset.scope); tg.items.push({ name: '', price: '', category: '', optionsText: '' }); tg.dirty = true; saveEditTarget_(el.dataset.scope); render(); break; }
       case 'delItem': { var tg2 = editTarget_(el.dataset.scope); tg2.items.splice(Number(el.dataset.i), 1); tg2.dirty = true; saveEditTarget_(el.dataset.scope); render(); break; }
       case 'clearItems': if (confirm('清空全部品項？')) { var tg3 = editTarget_(el.dataset.scope); tg3.items = []; tg3.dirty = true; saveEditTarget_(el.dataset.scope); render(); } break;
@@ -1228,6 +1307,7 @@
       compressPayImage(t.files[0]).then(function (d) { S.payEdit.image = d; S.payEdit.imageChanged = true; S.payEdit.removeImage = false; render(); })
         .catch(function (e) { toast(e.message, 5000); });
     } else if (t.id === 'storePhotoInput' || t.id === 'photoInput') {
+      dbg_('change 事件：' + t.id + ' files=' + (t.files ? t.files.length : '?'));
       handlePhotoPicked_(t);
     } else if (t.id === 'sumMenu') {
       S.sumMenuId = t.value; S.sum = null; loadSummary();
@@ -1238,12 +1318,12 @@
   // 所以 input 事件也處理，並在回到頁面（focus／pageshow／visibilitychange）時再檢查一次 input.files。
   document.addEventListener('input', function (ev) {
     var t = ev.target;
-    if (t && (t.id === 'storePhotoInput' || t.id === 'photoInput') && t.files && t.files[0]) handlePhotoPicked_(t);
+    if (t && (t.id === 'storePhotoInput' || t.id === 'photoInput')) { dbg_('input 事件：' + t.id + ' files=' + (t.files ? t.files.length : '?')); if (t.files && t.files[0]) handlePhotoPicked_(t); }
   });
   function checkPendingPhotoInputs_() {
     ['photoInput', 'storePhotoInput'].forEach(function (id) {
       var el = document.getElementById(id);
-      if (el && el.files && el.files[0]) handlePhotoPicked_(el);
+      if (el && el.files && el.files[0]) { if (!(lastPhotoSig_.indexOf(id + '|') === 0 && Date.now() - lastPhotoSigAt_ < 8000)) dbg_('回到頁面檢查：' + id + ' 有 ' + el.files.length + ' 個檔案'); handlePhotoPicked_(el); }
     });
   }
   document.addEventListener('visibilitychange', function () { if (document.visibilityState === 'visible') setTimeout(checkPendingPhotoInputs_, 300); });
