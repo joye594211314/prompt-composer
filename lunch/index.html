@@ -4,8 +4,11 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#06C755">
+<meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
+<meta http-equiv="Pragma" content="no-cache">
+<meta http-equiv="Expires" content="0">
 <title>午餐點餐</title>
-<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="style.css?v=20261209-2121">
 </head>
 <body>
 <header class="topbar">
@@ -18,10 +21,14 @@
 </nav>
 <main id="app"><div class="loading"><div class="spinner"></div>載入中…</div></main>
 <div id="sheet" class="sheet-wrap hidden"></div>
+<!-- 照片選擇欄位放在不會被重新繪製的地方：iPhone 開相機期間如果 #app 被重畫，欄位被換掉就收不到照片 -->
+<input type="file" accept="image/*" id="photoInput" class="filepersist" tabindex="-1" aria-hidden="true">
+<input type="file" accept="image/*" id="storePhotoInput" class="filepersist" tabindex="-1" aria-hidden="true">
+<input type="file" accept="image/*" id="payImageInput" class="filepersist" tabindex="-1" aria-hidden="true">
 <div id="toast" class="toast hidden"></div>
-<script src="config.js"></script>
-<script src="core.js"></script>
-<script src="mock.js"></script>
-<script src="app.js"></script>
+<script src="config.js?v=20261209-2121"></script>
+<script src="core.js?v=20261209-2121"></script>
+<script src="mock.js?v=20261209-2121"></script>
+<script src="app.js?v=20261209-2121"></script>
 </body>
 </html>

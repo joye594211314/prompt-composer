@@ -231,8 +231,10 @@
     if (params.get('demo') === 'cart' && !S._demoShown) { S._demoShown = true; openCart(); }
   }
 
+  var APP_BUILD = '20261209-2121';
   function myIdLink() {
-    return '<p class="muted small" style="text-align:center;margin-top:24px"><a href="#" data-act="myid" style="color:inherit">複製我的 LINE userId（設定管理員用）</a></p>';
+    return '<p class="muted small" style="text-align:center;margin-top:24px"><a href="#" data-act="myid" style="color:inherit">複製我的 LINE userId（設定管理員用）</a></p>' +
+      '<p class="muted ver" style="text-align:center">版本 ' + APP_BUILD + '</p>';
   }
 
   /* ----- 選品項的底部視窗 ----- */
@@ -453,6 +455,7 @@
       return '<button data-act="aview" data-v="' + v[0] + '" class="' + (S.adminView === v[0] ? 'on' : '') + '">' + v[1] + '</button>';
     }).join('') + '</div>';
     h += S.adminView === 'publish' ? publishHtml() : (S.adminView === 'stores' ? storesHtml() : (S.adminView === 'pay' ? payAdminHtml() : summaryHtml()));
+    h += '<p class="muted ver" style="text-align:center">版本 ' + APP_BUILD + '</p>';
     $app.innerHTML = h;
   }
 
@@ -519,7 +522,7 @@
       }).join('') + '</div><p class="muted small">點一下就帶入那家的菜單，只要設定截止時間就能發布。</p></div>';
     }
     h += '<div class="card"><h2>① 拍菜單，讓 AI 辨識</h2>' +
-      '<label class="btn primary block">📷 拍照或選照片<input type="file" accept="image/*" id="photoInput" hidden></label>' +
+      '<label class="btn primary block" for="photoInput">📷 拍照或選照片</label>' +
       photoStatusHtml_('') +
       (S.photo && !S.photoLoading ? '<img class="photo" src="' + S.photo.dataUrl + '" alt="菜單照片">' : '') +
       (S.extractError ? '<div class="banner err detail">' + esc(S.extractError) + '</div>' : '') +
@@ -685,12 +688,17 @@
     return '';
   }
   var photoSeq_ = { '': 0, store: 0 };
+  var lastPhotoSig_ = '', lastPhotoSigAt_ = 0;
   /** 選好照片：立刻清空 input（同一張再選也會觸發 change）、顯示讀取中、讀好才顯示預覽並開始辨識 */
   function handlePhotoPicked_(input) {
     var scope = input.id === 'storePhotoInput' ? 'store' : '';
     var file = input.files && input.files[0];
-    try { input.value = ''; } catch (e) {}
     if (!file) return;
+    // 同一個檔案可能同時收到 change、input、回到頁面檢查，只處理一次
+    var sig = input.id + '|' + file.name + '|' + file.size + '|' + file.lastModified;
+    if (sig === lastPhotoSig_ && Date.now() - lastPhotoSigAt_ < 8000) return;
+    lastPhotoSig_ = sig; lastPhotoSigAt_ = Date.now();
+    try { input.value = ''; } catch (e) {}
     if (scope === 'store' && !S.storeEdit) return;
     var seq = ++photoSeq_[scope];
     if (scope === 'store') { S.storePhotoLoading = true; S.storePhotoError = ''; }
@@ -703,12 +711,13 @@
         if (!S.storeEdit) return;
         S.storeEdit.photo = p; S.storeEdit.recognized = null; render(); storeExtract();
       } else {
-        S.photoLoading = false; S.photo = p; render(); extract();
+        S.photoLoading = false; S.photo = p; persistPhoto_(); render(); extract();
       }
     }).catch(function (e) {
       if (seq !== photoSeq_[scope]) return;
       if (scope === 'store') { S.storePhotoLoading = false; S.storePhotoError = e.message; }
       else { S.photoLoading = false; S.photoError = e.message; }
+      lastPhotoSig_ = ''; // 讀失敗的話，同一張再選一次還可以再試
       render();
       toast(e.message, 5000);
     });
@@ -775,7 +784,7 @@
       S.savedStoreMsg = '';
       S.sumMenuId = r.menu.menuId;
       setMenu(r.menu, null);
-      S.draft = null; S.photo = null; try { localStorage.removeItem('lunch_admin_draft'); } catch (e) {}
+      S.draft = null; S.photo = null; persistPhoto_(); try { localStorage.removeItem('lunch_admin_draft'); } catch (e) {}
       loadDraft(); loadMenus(); render();
     }).catch(function (e) { S.publishing = false; render(); toast(e.message, 5000); });
   }
@@ -869,7 +878,7 @@
         '<button class="btn sm" data-act="payBack">← 回列表</button></div>' +
         '<div class="label">名稱 *（大家會看到）</div><input class="txt" data-pfield="label" maxlength="20" value="' + esc(e.label) + '" placeholder="例如：LINE Pay、街口、玉山銀行">' +
         '<div class="label">收款圖片（QR code）</div>' +
-        '<label class="btn block">📷 選擇或拍攝圖片<input type="file" accept="image/*" id="payImageInput" hidden></label>' +
+        '<label class="btn block" for="payImageInput">📷 選擇或拍攝圖片</label>' +
         (img ? '<img class="payqr" src="' + esc(img) + '" alt="預覽"><button class="btn danger sm" data-act="payRemoveImage">移除圖片</button>' : '<p class="muted small">建議直接用 App 裡「收款碼」的截圖，網頁會自動縮小。只剩 QR code 最清楚。</p>') +
         '<div class="label">備註（選填，例如銀行帳號、轉帳說明）</div>' +
         '<textarea class="txt" data-pfield="note" rows="3" maxlength="300" placeholder="例如：玉山銀行 808\n帳號 0123-456-789012">' + esc(e.note) + '</textarea>' +
@@ -1003,7 +1012,7 @@
       '<div class="label">店名 *</div><input class="txt" data-sfield="name" maxlength="40" value="' + esc(e.name) + '">' +
       '<div class="label">店家電話（選填）</div><input class="txt" data-sfield="phone" inputmode="tel" maxlength="30" value="' + esc(e.phone) + '"></div>';
     h += '<div class="card"><h2>📷 用照片更新品項（選填）</h2>' +
-      '<label class="btn block">拍新的菜單照片<input type="file" accept="image/*" id="storePhotoInput" hidden></label>' +
+      '<label class="btn block" for="storePhotoInput">拍新的菜單照片</label>' +
       photoStatusHtml_('store') +
       (e.photo && !S.storePhotoLoading ? '<img class="photo" src="' + e.photo.dataUrl + '" alt="菜單照片">' : '') +
       (e.extractError ? '<div class="banner err detail">' + esc(e.extractError) + '</div>' : '') +
@@ -1224,6 +1233,34 @@
       S.sumMenuId = t.value; S.sum = null; loadSummary();
     }
   });
+
+  // 有些 iPhone／LINE 版本從相機回來時不會觸發 change，只觸發 input，或兩個都不觸發。
+  // 所以 input 事件也處理，並在回到頁面（focus／pageshow／visibilitychange）時再檢查一次 input.files。
+  document.addEventListener('input', function (ev) {
+    var t = ev.target;
+    if (t && (t.id === 'storePhotoInput' || t.id === 'photoInput') && t.files && t.files[0]) handlePhotoPicked_(t);
+  });
+  function checkPendingPhotoInputs_() {
+    ['photoInput', 'storePhotoInput'].forEach(function (id) {
+      var el = document.getElementById(id);
+      if (el && el.files && el.files[0]) handlePhotoPicked_(el);
+    });
+  }
+  document.addEventListener('visibilitychange', function () { if (document.visibilityState === 'visible') setTimeout(checkPendingPhotoInputs_, 300); });
+  window.addEventListener('pageshow', function () { setTimeout(checkPendingPhotoInputs_, 300); });
+  window.addEventListener('focus', function () { setTimeout(checkPendingPhotoInputs_, 300); });
+
+  // 記住照片：iPhone 開相機時如果網頁被系統回收重載，照片不會消失
+  function persistPhoto_() {
+    try {
+      if (S.photo && S.photo.dataUrl && S.photo.dataUrl.length < 3500000) sessionStorage.setItem('lunch_photo', JSON.stringify(S.photo));
+      else sessionStorage.removeItem('lunch_photo');
+    } catch (e) {}
+  }
+  function restorePhoto_() {
+    try { var p = JSON.parse(sessionStorage.getItem('lunch_photo') || 'null'); if (p && p.dataUrl && !S.photo) S.photo = p; } catch (e) {}
+  }
+  try { restorePhoto_(); } catch (e) {}
 
   // 每分鐘更新倒數；截止時間到了就重新抓資料
   setInterval(function () {

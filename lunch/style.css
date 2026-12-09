@@ -133,3 +133,5 @@ textarea.txt{resize:vertical}
 .drinkchk input{width:18px;height:18px;margin:0}
 .banner.info{background:#e8f1fd;color:#1d4f91}
 .banner.detail,.banner.err.detail{white-space:pre-line;word-break:break-all;margin-top:8px;font-size:13px}
+.filepersist{position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0}
+.ver{font-size:12px;margin-top:6px}
