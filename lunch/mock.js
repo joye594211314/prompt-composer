@@ -12,7 +12,8 @@
     { name: '麻醬乾麵', price: 50, category: '麵類' },
     { name: '貢丸湯', price: 30, category: '湯品' },
     { name: '味噌湯', price: 25, category: '湯品' },
-    { name: '古早味紅茶', price: 25, category: '飲料', options: [{ name: '無糖', add: 0 }, { name: '微糖', add: 0 }] }
+    { name: '古早味紅茶', price: 25, category: '飲料', options: [{ name: '無糖', add: 0 }, { name: '微糖', add: 0 }] },
+    { name: '特選牛雙寶', price: 178, category: '主廚推薦', options: [{ name: '麵', add: 0 }, { name: '粄條', add: 0 }, { name: '手工麵疙瘩', add: 10 }] }
   ]);
   var me = { userId: 'Umock000000000000000000000000me', name: '柏全', picture: '' };
   var state = {
@@ -21,7 +22,11 @@
       cutoff: now + 95 * 60000, status: 'open', items: sampleItems, note: '12:00 送到 3 樓'
     }],
     orders: [],
-    groups: [{ groupId: 'Cmockgroup1', name: '資訊部午餐群', lastSeen: now }]
+    groups: [{ groupId: 'Cmockgroup1', name: '資訊部午餐群', lastSeen: now }],
+    stores: [
+      { storeId: 's1', name: '好味便當', phone: '02-2345-6789', items: sampleItems, createdAt: now - 86400e3 * 3, updatedAt: now - 86400e3 * 2 },
+      { storeId: 's2', name: '阿嬤的家常麵館', phone: '02-2567-8901', items: normalizeItems_([{ name: '炸醬麵', price: 70, category: '麵類', options: [{ name: '大', add: 15 }] }, { name: '酸辣湯餃', price: 85, category: '水餃' }]), createdAt: now - 86400e3 * 9, updatedAt: now - 86400e3 * 9 }
+    ]
   };
   function addOrder(uid, name, lines, paid, t) {
     var r = sanitizeLines_(lines, sampleItems);
@@ -32,7 +37,11 @@
   addOrder('U3', '王經理', [{ itemId: 'i6', option: '大碗', qty: 1, note: '不要辣' }], true, 2000e3);
   addOrder('U4', '佳玲', [{ itemId: 'i1', qty: 2, note: '不要香菜' }, { itemId: 'i5', qty: 1 }], false, 1000e3);
   addOrder('U5', '志豪', [{ itemId: 'i1', option: '大', qty: 1 }, { itemId: 'i9', qty: 1 }], true, 500e3);
+  addOrder('U6', '雅婷', [{ itemId: 'i11', option: '粄條', qty: 1, note: '不要辣' }], false, 100e3);
 
+  function pubStore(s) {
+    return { storeId: s.storeId, name: s.name, phone: s.phone, items: s.items, itemCount: s.items.length, updatedAt: s.updatedAt, updatedText: formatTime_(s.updatedAt) };
+  }
   function cur() { return state.menus.slice().sort(function (a, b) { return b.createdAt - a.createdAt; })[0] || null; }
   function byId(id) { return id ? state.menus.filter(function (m) { return m.menuId === id; })[0] : cur(); }
   function pub(m) {
@@ -94,7 +103,39 @@
         return { menuId: m.menuId, store: m.store, cutoff: m.cutoff, cutoffText: formatTime_(m.cutoff), open: menuIsOpen_(m, Date.now()) };
       }) };
     },
-    listGroups: function () { return { groups: state.groups }; }
+    listGroups: function () { return { groups: state.groups }; },
+    listStores: function () {
+      return { stores: state.stores.slice().sort(function (a, b) { return b.updatedAt - a.updatedAt; }).map(pubStore) };
+    },
+    saveStore: function (d) {
+      var name = cleanText_(d.name, 40);
+      if (!name) throw new Error('請填店名');
+      var items = normalizeItems_(d.items);
+      if (!items.length) throw new Error('店家至少要有一個品項');
+      var eq = function (a, b) { return cleanText_(a).toLowerCase() === cleanText_(b).toLowerCase(); };
+      var target = d.storeId ? state.stores.filter(function (x) { return x.storeId === d.storeId; })[0] : state.stores.filter(function (x) { return eq(x.name, name); })[0];
+      if (d.storeId && !target) throw new Error('找不到這個店家，可能已被刪除');
+      if (target && d.mode === 'merge') {
+        var merged = target.items.slice();
+        items.forEach(function (n) {
+          var idx = -1; merged.forEach(function (o, i) { if (eq(o.name, n.name)) idx = i; });
+          if (idx >= 0) merged[idx] = { name: n.name, price: n.price, category: n.category || merged[idx].category, options: n.options }; else merged.push(n);
+        });
+        items = normalizeItems_(merged);
+      }
+      if (target) {
+        target.name = name; if (d.phone || !d.keepPhoneIfEmpty) target.phone = cleanText_(d.phone, 30);
+        target.items = items; target.updatedAt = Date.now();
+        return { store: pubStore(target), created: false };
+      }
+      var st = { storeId: 's' + Date.now().toString(36), name: name, phone: cleanText_(d.phone, 30), items: items, createdAt: Date.now(), updatedAt: Date.now() };
+      state.stores.push(st);
+      return { store: pubStore(st), created: true };
+    },
+    deleteStore: function (d) {
+      state.stores = state.stores.filter(function (x) { return x.storeId !== d.storeId; });
+      return {};
+    }
   };
   window.MockApi = {
     me: me,
@@ -108,7 +149,7 @@
             r.ok = true;
             resolve(JSON.parse(JSON.stringify(r)));
           } catch (e) { reject(e); }
-        }, action === 'extractMenu' ? 900 : 60);
+        }, action === 'extractMenu' ? (window.__mockExtractDelay || 900) : 60);
       });
     }
   };

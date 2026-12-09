@@ -49,6 +49,63 @@ function optionsToText_(opts) {
   }).join(', ');
 }
 
+
+/**
+ * 有沒有「標準款」：品項有規格，但沒有任何一個規格是加價 0 的
+ * （例如只寫「大 +10」，代表基本款就是標準，沒被列成規格）。
+ * 這種品項點餐時才會多一個「標準」可以選。
+ */
+function hasStandardOption_(it) {
+  var opts = (it && it.options) || [];
+  return opts.length > 0 && !opts.some(function (o) { return !(o.add > 0); });
+}
+
+/**
+ * 品項的預設規格（打開選品項視窗時先選好的那個）。
+ * - 沒有規格 → ''
+ * - 有規格且有加價 0 的（例如 麵/粄條/手工麵疙瘩+10）→ 第一個規格，不會有「標準」
+ * - 有規格但全部都要加價（例如 大+10）→ ''（標準款）
+ */
+function defaultOption_(it) {
+  var opts = (it && it.options) || [];
+  if (!opts.length || hasStandardOption_(it)) return '';
+  return opts[0].name;
+}
+
+/**
+ * 決定某一行訂單要用哪個規格。
+ * - 有列基本款的品項：沒傳規格、或傳了菜單上沒有的「標準」 → 用第一個規格（舊訂單、舊草稿相容）
+ * - 只有加價規格的品項：沒傳規格 → 標準款（沿用原本的基本價格）
+ * - 規格不在菜單上 → 丟錯誤
+ * 回傳 { option, add }
+ */
+function resolveOption_(it, option) {
+  option = cleanText_(option, 30);
+  var opts = (it && it.options) || [];
+  if (!opts.length) {
+    if (option) throw new Error('「' + it.name + '」沒有「' + option + '」這個選項');
+    return { option: '', add: 0 };
+  }
+  var found = null;
+  opts.forEach(function (o) { if (o.name === option) found = o; });
+  if (found) return { option: found.name, add: found.add || 0 };
+  if (option === '' || option === '標準') {
+    if (hasStandardOption_(it)) return { option: '', add: 0 };
+    return { option: opts[0].name, add: opts[0].add || 0 };
+  }
+  throw new Error('「' + it.name + '」沒有「' + option + '」這個選項，請重新選擇規格');
+}
+
+/**
+ * 規格排序：加價 0（基本款）的排前面，加價的排後面，同組維持原本順序。
+ * 這樣「第一個規格」就是基本款，預設選它不會多收錢。
+ */
+function orderOptions_(opts) {
+  var base = [], extra = [];
+  opts.forEach(function (o) { (o.add > 0 ? extra : base).push(o); });
+  return base.concat(extra);
+}
+
 /** 整理菜單品項，重新編號 id（i1, i2, ...）。發布後菜單就不再修改，所以 id 穩定。 */
 function normalizeItems_(items) {
   var out = [];
@@ -69,6 +126,7 @@ function normalizeItems_(items) {
     // 去除重複選項名稱
     var seen = {};
     options = options.filter(function (o) { if (seen[o.name]) return false; seen[o.name] = 1; return true; });
+    options = orderOptions_(options);
     out.push({
       id: 'i' + (out.length + 1),
       name: name,
@@ -95,13 +153,8 @@ function sanitizeLines_(lines, items) {
     if (!it) throw new Error('菜單上找不到這個品項，請重新整理頁面');
     var qty = Math.floor(Number(l.qty));
     if (!(qty >= 1 && qty <= 50)) throw new Error('「' + it.name + '」的份數要在 1～50 之間');
-    var option = cleanText_(l.option, 30), add = 0;
-    if (option) {
-      var found = null;
-      (it.options || []).forEach(function (o) { if (o.name === option) found = o; });
-      if (!found) throw new Error('「' + it.name + '」沒有「' + option + '」這個選項');
-      add = found.add || 0;
-    }
+    var resolved = resolveOption_(it, l.option);
+    var option = resolved.option, add = resolved.add;
     var note = cleanText_(l.note, 60);
     var unit = (it.price || 0) + add;
     var key = it.id + '|' + option + '|' + note;
@@ -242,14 +295,75 @@ function menuIsOpen_(menu, now) {
   return !!menu && menu.status === 'open' && (now || Date.now()) < Number(menu.cutoff);
 }
 
-/** 解析 Gemini 回傳的 JSON 文字 */
+/** 從 start 開始，找出成對的最外層 JSON（物件或陣列），會忽略字串裡的括號。沒有結尾就回傳空字串 */
+function balancedFrom_(t, start) {
+  var open = t[start], close = open === '{' ? '}' : ']', depth = 0, inStr = false, esc = false;
+  for (var j = start; j < t.length; j++) {
+    var c = t[j];
+    if (inStr) {
+      if (esc) esc = false;
+      else if (c === '\\') esc = true;
+      else if (c === '"') inStr = false;
+      continue;
+    }
+    if (c === '"') { inStr = true; continue; }
+    if (c === open) depth++;
+    else if (c === close) {
+      depth--;
+      if (depth === 0) return t.slice(start, j + 1);
+    }
+  }
+  return '';
+}
+
+/** 找出文字裡所有完整的 JSON 物件／陣列（由前到後） */
+function findJsonCandidates_(t) {
+  var out = [];
+  for (var i = 0; i < t.length && out.length < 20; i++) {
+    if (t[i] !== '{' && t[i] !== '[') continue;
+    var piece = balancedFrom_(t, i);
+    if (!piece) continue;
+    try {
+      var v = JSON.parse(piece);
+      if (v && typeof v === 'object') out.push(v);
+      i += piece.length - 1; // 跳過這個 JSON 的內容
+    } catch (e) {}
+  }
+  return out;
+}
+
+function isMenuShape_(d) {
+  return !!d && typeof d === 'object' && (Array.isArray(d) || Array.isArray(d.items));
+}
+
+function snippet_(t, n) {
+  t = String(t || '').replace(/\s+/g, ' ').trim();
+  return t.length > n ? t.slice(0, n) + '…' : t;
+}
+
+/**
+ * 解析 Gemini 回傳的 JSON 文字。容忍：``` 包裝、前後有說明文字、最外層是陣列。
+ * 失敗時丟出錯誤，錯誤訊息會附一小段原始回傳，方便除錯。
+ */
 function parseGeminiJson_(text) {
-  var t = String(text || '').trim().replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '').trim();
-  var data;
-  try { data = JSON.parse(t); } catch (e) {
-    var a = t.indexOf('{'), b = t.lastIndexOf('}');
-    if (a < 0 || b <= a) throw new Error('AI 回傳的格式看不懂，請再試一次');
-    data = JSON.parse(t.slice(a, b + 1));
+  var raw = String(text || '');
+  var t = raw.trim()
+    .replace(/^```(?:json|javascript|js)?\s*/i, '')
+    .replace(/```\s*$/, '')
+    .trim();
+  var data = null, err = null;
+  try { data = JSON.parse(t); } catch (e) { err = e; }
+  if (!isMenuShape_(data)) {
+    var fixed = t.replace(/,\s*([}\]])/g, '$1'); // 常見小問題：結尾多逗號
+    var cands = findJsonCandidates_(fixed);
+    for (var k = 0; k < cands.length; k++) {
+      if (isMenuShape_(cands[k])) { data = cands[k]; break; }
+    }
+  }
+  if (!isMenuShape_(data)) {
+    var e = new Error('AI 回傳的格式看不懂，請再試一次，或改成手動輸入品項' + (raw.trim() ? '（AI 回傳片段：「' + snippet_(raw, 80) + '」）' : ''));
+    e.parseFailed = true;
+    throw e;
   }
   if (Array.isArray(data)) data = { items: data };
   return {
@@ -265,6 +379,7 @@ if (typeof module !== 'undefined' && module.exports) {
     normalizeItems_: normalizeItems_, sanitizeLines_: sanitizeLines_, computeSummary_: computeSummary_,
     buildCallText_: buildCallText_, buildStatsText_: buildStatsText_, parseCutoff_: parseCutoff_,
     formatTime_: formatTime_, formatDate_: formatDate_, toLocalInput_: toLocalInput_, menuIsOpen_: menuIsOpen_,
-    parseGeminiJson_: parseGeminiJson_, lineLabel_: lineLabel_
+    parseGeminiJson_: parseGeminiJson_, lineLabel_: lineLabel_, defaultOption_: defaultOption_, hasStandardOption_: hasStandardOption_,
+    resolveOption_: resolveOption_, findJsonCandidates_: findJsonCandidates_
   };
 }

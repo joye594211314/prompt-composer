@@ -11,8 +11,9 @@
     user: null, isAdmin: false, menu: null, myOrder: null,
     cart: [], dirty: false, saving: false,
     tab: 'order', adminView: 'publish',
-    draft: null, photo: null, extracting: false, publishing: false, published: null,
-    groups: [], menus: [], sumMenuId: '', sum: null, sumLoading: false
+    draft: null, photo: null, extracting: false, extractStart: 0, publishing: false, published: null,
+    groups: [], menus: [], sumMenuId: '', sum: null, sumLoading: false,
+    stores: [], storeEdit: null, publishedStore: null, savedStoreMsg: ''
   };
 
   /* ---------------- 工具 ---------------- */
@@ -129,6 +130,11 @@
     } catch (e) {}
   }
   function cartLine(l) { return { itemId: l.itemId, option: l.option || '', qty: l.qty, note: l.note || '' }; }
+  /** 跟後端用同一套規則決定規格（見 Core.gs resolveOption_），舊訂單沒選規格時畫面和後端算出來的一樣 */
+  function effOption(it, option) {
+    if (!it) return option || '';
+    try { return resolveOption_(it, option).option; } catch (e) { return option || ''; }
+  }
   function saveDraft() {
     try {
       if (S.dirty) localStorage.setItem(draftKey(), JSON.stringify(S.cart));
@@ -137,9 +143,7 @@
   }
   function itemById(id) { return (S.menu.items || []).filter(function (i) { return i.id === id; })[0]; }
   function unitPrice(it, option) {
-    var add = 0;
-    (it.options || []).forEach(function (o) { if (o.name === option) add = o.add || 0; });
-    return (it.price || 0) + add;
+    try { return (it.price || 0) + resolveOption_(it, option).add; } catch (e) { return it.price || 0; }
   }
   function cartTotals() {
     var qty = 0, amt = 0;
@@ -227,7 +231,7 @@
   function openPick(id) {
     var it = itemById(id);
     if (!it) return;
-    pick = { it: it, option: '', qty: 1, note: '' };
+    pick = { it: it, option: defaultOption_(it), qty: 1, note: '' };
     renderPick();
   }
   function renderPick() {
@@ -236,7 +240,8 @@
       '<div class="muted">' + (it.price === null ? '時價（金額以店家為準）' : money(it.price)) + '</div>';
     if (it.options && it.options.length) {
       h += '<div class="label">規格</div><div>';
-      h += '<button class="opt' + (pick.option === '' ? ' on' : '') + '" data-act="opt" data-v="">標準</button>';
+      // 只有「加價規格」（例如只寫 大+10）才多一個「標準」；欄位式規格（麵/粄條/手工麵疙瘩）每個都列在 options 裡，不再多一個標準
+      if (hasStandardOption_(it)) h += '<button class="opt' + (pick.option === '' ? ' on' : '') + '" data-act="opt" data-v="">標準</button>';
       it.options.forEach(function (o) {
         h += '<button class="opt' + (pick.option === o.name ? ' on' : '') + '" data-act="opt" data-v="' + esc(o.name) + '">' +
           esc(o.name) + (o.add ? ' ' + (o.add > 0 ? '+' : '') + o.add : '') + '</button>';
@@ -275,7 +280,8 @@
     S.cart.forEach(function (l, i) {
       var it = itemById(l.itemId);
       if (!it) return;
-      h += '<div class="line"><div class="info"><div><b>' + esc(it.name) + '</b>' + (l.option ? '（' + esc(l.option) + '）' : '') + '</div>' +
+      var eo = effOption(it, l.option);
+      h += '<div class="line"><div class="info"><div><b>' + esc(it.name) + '</b>' + (eo ? '（' + esc(eo) + '）' : '') + '</div>' +
         (l.note ? '<div class="note">備註：' + esc(l.note) + '</div>' : '') +
         '<div class="muted small">' + money(unitPrice(it, l.option)) + ' × ' + l.qty + ' = ' + money(unitPrice(it, l.option) * l.qty) + '</div></div>' +
         (m.open ? '<div class="qtybox sm"><button data-act="lq" data-i="' + i + '" data-d="-1">−</button><span>' + l.qty + '</span><button data-act="lq" data-i="' + i + '" data-d="1">＋</button></div>' : '<b>×' + l.qty + '</b>') +
@@ -332,6 +338,10 @@
     if (!S.draft) loadDraft();
     api('listGroups').then(function (r) { S.groups = r.groups || []; if (S.tab === 'admin') render(); }).catch(function () {});
     loadMenus();
+    loadStores();
+    if (!S.storeEdit) {
+      try { var se = JSON.parse(localStorage.getItem('lunch_store_edit') || 'null'); if (se) S.storeEdit = se; } catch (e) {}
+    }
   }
   function loadMenus() {
     return api('listMenus').then(function (r) {
@@ -350,10 +360,35 @@
   }
 
   function renderAdmin() {
-    var h = '<div class="seg"><button data-act="aview" data-v="publish" class="' + (S.adminView === 'publish' ? 'on' : '') + '">發布菜單</button>' +
-      '<button data-act="aview" data-v="summary" class="' + (S.adminView === 'summary' ? 'on' : '') + '">統計 / 收錢</button></div>';
-    h += S.adminView === 'publish' ? publishHtml() : summaryHtml();
+    var h = '<div class="seg">' + [['publish', '發布菜單'], ['stores', '常用店家'], ['summary', '統計 / 收錢']].map(function (v) {
+      return '<button data-act="aview" data-v="' + v[0] + '" class="' + (S.adminView === v[0] ? 'on' : '') + '">' + v[1] + '</button>';
+    }).join('') + '</div>';
+    h += S.adminView === 'publish' ? publishHtml() : (S.adminView === 'stores' ? storesHtml() : summaryHtml());
     $app.innerHTML = h;
+  }
+
+  function itemsEditorHtml_(items, scope) {
+    var sc = scope ? ' data-scope="' + scope + '"' : '';
+    var h = '<div class="card"><h2>' + (scope === 'store' ? '品項' : '② 核對品項') + '（' + items.length + '）</h2>';
+    if (!items.length) h += '<p class="muted">還沒有品項。可以用 AI 辨識，或按下面按鈕手動新增。</p>';
+    items.forEach(function (it, i) {
+      h += '<div class="edit-item"><div class="r1">' +
+        '<input class="txt" data-edit="name" data-i="' + i + '"' + sc + ' placeholder="品名" value="' + esc(it.name) + '">' +
+        '<input class="txt" data-edit="price" data-i="' + i + '"' + sc + ' inputmode="numeric" placeholder="價格" value="' + (it.price == null ? '' : esc(it.price)) + '">' +
+        '<button class="iconbtn" data-act="delItem" data-i="' + i + '"' + sc + ' aria-label="刪除">🗑</button></div>' +
+        '<div class="r2"><input class="txt" data-edit="category" data-i="' + i + '"' + sc + ' placeholder="分類" value="' + esc(it.category || '') + '">' +
+        '<input class="txt" data-edit="optionsText" data-i="' + i + '"' + sc + ' placeholder="規格，例如：麵, 粄條, 手工麵疙瘩+10" value="' + esc(it.optionsText || '') + '"></div></div>';
+    });
+    h += '<button class="btn block" data-act="addItem"' + sc + '>＋ 新增品項</button>' +
+      (items.length ? '<button class="btn danger sm" style="margin-top:8px" data-act="clearItems"' + sc + '>清空全部品項</button>' : '') + '</div>';
+    return h;
+  }
+  function editTarget_(scope) { return scope === 'store' ? S.storeEdit : S.draft; }
+  function saveEditTarget_(scope) { if (scope === 'store') saveStoreEdit(); else saveAdminDraft(); }
+  function itemsFromDraft_(list) {
+    return normalizeItems_((list || []).map(function (it) {
+      return { name: it.name, price: it.price === '' ? null : it.price, category: it.category, options: parseOptionsText_(it.optionsText) };
+    }));
   }
 
   function publishHtml() {
@@ -366,28 +401,36 @@
         '<button class="btn block" style="margin-top:8px" data-act="copyLink">複製點餐連結</button>' +
         '<p class="muted small">或在群組輸入「今日菜單」，機器人會回覆點餐按鈕。</p>' +
         '<button class="btn block" style="margin-top:8px" data-act="newDraft">再發布另一份菜單</button></div>';
+      var ps = S.publishedStore;
+      if (ps) {
+        var same = findStoreByName_(ps.store);
+        h += '<div class="card"><h2>⭐ 常用店家</h2>';
+        if (S.savedStoreMsg) h += '<div class="banner ok">' + esc(S.savedStoreMsg) + '</div>';
+        else if (same) {
+          h += '<p class="muted">常用店家裡已經有「' + esc(same.name) + '」（' + same.itemCount + ' 項，更新於 ' + esc(same.updatedText) + '）。</p>' +
+            '<button class="btn block" data-act="savePublishedStore" data-mode="replace">用這次的菜單更新「' + esc(same.name) + '」</button>' +
+            '<button class="btn block" style="margin-top:8px" data-act="savePublishedStore" data-mode="merge">合併到「' + esc(same.name) + '」（同名品項更新價格，新品項加在後面）</button>';
+        } else {
+          h += '<p class="muted">把這家存成常用店家，下次不用再拍照。</p>' +
+            '<button class="btn block" data-act="savePublishedStore" data-mode="replace">⭐ 存成常用店家</button>';
+        }
+        h += '</div>';
+      }
       return h;
+    }
+    if (S.stores.length) {
+      h += '<div class="card"><h2>⭐ 常用店家</h2><div class="storechips">' + S.stores.map(function (st) {
+        return '<button class="btn sm" data-act="useStore" data-id="' + esc(st.storeId) + '">' + esc(st.name) + ' <span class="muted small">' + st.itemCount + ' 項</span></button>';
+      }).join('') + '</div><p class="muted small">點一下就帶入那家的菜單，只要設定截止時間就能發布。</p></div>';
     }
     h += '<div class="card"><h2>① 拍菜單，讓 AI 辨識</h2>' +
       '<label class="btn primary block">📷 拍照或選照片<input type="file" accept="image/*" id="photoInput" hidden></label>' +
       (S.photo ? '<img class="photo" src="' + S.photo.dataUrl + '" alt="菜單照片">' : '') +
       (S.photo ? '<button class="btn block" data-act="extract"' + (S.extracting ? ' disabled' : '') + '>' +
-        (S.extracting ? '<span class="spinner inline"></span> AI 辨識中，約 10～40 秒…' : '🤖 用 AI 辨識這張照片') + '</button>' : '') +
+        (S.extracting ? '<span class="spinner inline"></span> <span id="extractProgress">' + extractProgressText() + '</span>' : '🤖 用 AI 辨識這張照片') + '</button>' : '') +
       '<p class="muted small">照片會先在手機上縮小再上傳。AI 可能會看錯，請務必核對下面的品項和價格。</p></div>';
 
-    h += '<div class="card"><h2>② 核對品項（' + d.items.length + '）</h2>';
-    if (!d.items.length) h += '<p class="muted">還沒有品項。可以用上面的 AI 辨識，或按下面按鈕手動新增。</p>';
-    d.items.forEach(function (it, i) {
-      h += '<div class="edit-item"><div class="r1">' +
-        '<input class="txt" data-edit="name" data-i="' + i + '" placeholder="品名" value="' + esc(it.name) + '">' +
-        '<input class="txt" data-edit="price" data-i="' + i + '" inputmode="numeric" placeholder="價格" value="' + (it.price == null ? '' : esc(it.price)) + '">' +
-        '<button class="iconbtn" data-act="delItem" data-i="' + i + '" aria-label="刪除">🗑</button></div>' +
-        '<div class="r2"><input class="txt" data-edit="category" data-i="' + i + '" placeholder="分類" value="' + esc(it.category || '') + '">' +
-        '<input class="txt" data-edit="optionsText" data-i="' + i + '" placeholder="規格，例如：大+10, 小" value="' + esc(it.optionsText || '') + '"></div></div>';
-    });
-    h += '<button class="btn block" data-act="addItem">＋ 新增品項</button>' +
-      (d.items.length ? '<button class="btn danger sm" style="margin-top:8px" data-act="clearItems">清空全部品項</button>' : '') + '</div>';
-
+    h += itemsEditorHtml_(d.items, '');
     h += '<div class="card"><h2>③ 店家與截止時間</h2>' +
       '<div class="label">店名 *</div><input class="txt" data-field="store" maxlength="40" value="' + esc(d.store) + '" placeholder="例如：好味便當">' +
       '<div class="label">店家電話（選填）</div><input class="txt" data-field="phone" inputmode="tel" maxlength="30" value="' + esc(d.phone) + '">' +
@@ -464,7 +507,7 @@
         var c = document.createElement('canvas'); c.width = w; c.height = h;
         var ctx = c.getContext('2d'); ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, w, h); ctx.drawImage(img, 0, 0, w, h);
         URL.revokeObjectURL(url);
-        var dataUrl = c.toDataURL('image/jpeg', 0.85);
+        var dataUrl = c.toDataURL('image/jpeg', 0.8);
         resolve({ dataUrl: dataUrl, base64: dataUrl.split(',')[1] });
       };
       img.onerror = function () { URL.revokeObjectURL(url); reject(new Error('讀不到這張照片，請改用 JPG 或 PNG')); };
@@ -472,11 +515,27 @@
     });
   }
 
+  function extractProgressText() {
+    var sec = S.extractStart ? Math.floor((Date.now() - S.extractStart) / 1000) : 0;
+    return 'AI 辨識中，大約需要 10～30 秒（已經過 ' + sec + ' 秒）' + (sec >= 45 ? '，還在處理，請再等一下…' : '');
+  }
+  var extractTimer = null;
+  function startExtractProgress() {
+    S.extractStart = Date.now();
+    clearInterval(extractTimer);
+    extractTimer = setInterval(function () {
+      var el = document.getElementById('extractProgress');
+      if (!el || !S.extracting) { clearInterval(extractTimer); return; }
+      el.textContent = extractProgressText();
+    }, 1000);
+  }
+  function stopExtractProgress() { clearInterval(extractTimer); S.extracting = false; }
+
   function extract() {
     if (!S.photo || S.extracting) return;
-    S.extracting = true; render();
+    S.extracting = true; startExtractProgress(); render();
     api('extractMenu', { imageBase64: S.photo.base64, mimeType: 'image/jpeg' }).then(function (r) {
-      S.extracting = false;
+      stopExtractProgress();
       var res = r.result || {};
       if (S.draft.items.length && !confirm('要用 AI 辨識的結果取代目前的 ' + S.draft.items.length + ' 個品項嗎？\n（按「取消」會加在後面）')) {
         S.draft.items = S.draft.items.concat(toDraftItems(res.items));
@@ -487,7 +546,7 @@
       if (!S.draft.phone && res.phone) S.draft.phone = res.phone;
       saveAdminDraft(); render();
       toast('辨識到 ' + (res.items || []).length + ' 個品項，請核對價格');
-    }).catch(function (e) { S.extracting = false; render(); toast(e.message, 5000); });
+    }).catch(function (e) { stopExtractProgress(); render(); toast(e.message, 5000); });
   }
   function toDraftItems(items) {
     return (items || []).map(function (it) {
@@ -513,6 +572,8 @@
     api('publishMenu', { store: d.store, phone: d.phone, note: d.note, cutoff: d.cutoff, items: clean, pushGroupId: d.pushGroupId }).then(function (r) {
       S.publishing = false;
       S.published = r.menu; S.publishedPush = r.push;
+      S.publishedStore = { store: cleanText_(d.store, 40), phone: cleanText_(d.phone, 30), items: clean };
+      S.savedStoreMsg = '';
       S.sumMenuId = r.menu.menuId;
       setMenu(r.menu, null);
       S.draft = null; S.photo = null; try { localStorage.removeItem('lunch_admin_draft'); } catch (e) {}
@@ -561,6 +622,168 @@
     }).catch(function (e) { toast(e.message, 4000); });
   }
 
+
+  /* ---------------- 常用店家 ---------------- */
+  function findStoreByName_(name) {
+    var n = cleanText_(name).toLowerCase();
+    return S.stores.filter(function (st) { return cleanText_(st.name).toLowerCase() === n; })[0] || null;
+  }
+  function loadStores() {
+    return api('listStores').then(function (r) {
+      S.stores = r.stores || [];
+      if (S.tab === 'admin') render();
+    }).catch(function (e) { toast(e.message, 4000); });
+  }
+  function saveStoreEdit() {
+    try {
+      if (S.storeEdit && S.storeEdit.dirty) localStorage.setItem('lunch_store_edit', JSON.stringify(S.storeEdit));
+      else localStorage.removeItem('lunch_store_edit');
+    } catch (e) {}
+  }
+  function storeToEdit_(st) {
+    return {
+      storeId: st ? st.storeId : '', name: st ? st.name : '', phone: st ? st.phone : '',
+      items: st ? toDraftItems(st.items) : [], updatedText: st ? st.updatedText : '',
+      dirty: false, photo: null, recognized: null
+    };
+  }
+  function openStoreEditor(storeId, fromPublish) {
+    var st = storeId ? S.stores.filter(function (x) { return x.storeId === storeId; })[0] : null;
+    if (storeId && !st) return toast('找不到這個店家');
+    S.storeEdit = storeToEdit_(st);
+    S.storeEdit.fromPublish = !!fromPublish;
+    if (fromPublish) {
+      // 從發布頁帶入目前草稿的內容
+      var d = S.draft;
+      S.storeEdit.items = d.items.map(function (it) { return Object.assign({}, it); });
+      if (!S.storeEdit.name) S.storeEdit.name = d.store;
+      if (!S.storeEdit.phone) S.storeEdit.phone = d.phone;
+    }
+    S.storeEdit.dirty = true; saveStoreEdit();
+    S.adminView = 'stores'; render(); window.scrollTo(0, 0);
+  }
+
+  function storesHtml() {
+    var e = S.storeEdit;
+    if (e) return storeEditorHtml(e);
+    var h = '<div class="card"><div class="row between"><h2 style="margin:0">⭐ 常用店家（' + S.stores.length + '）</h2>' +
+      '<button class="btn primary sm" data-act="newStore">＋ 新增店家</button></div>' +
+      '<p class="muted small">存起來的店家，下次發布不用再拍照。</p>';
+    if (!S.stores.length) h += '<div class="empty"><div class="big">🏪</div>還沒有常用店家<br><span class="small">發布菜單後可以一鍵存成常用店家，或在這裡新增。</span></div>';
+    S.stores.forEach(function (st) {
+      h += '<div class="store-row"><div class="info"><div class="nm">' + esc(st.name) + '</div>' +
+        '<div class="muted small">' + st.itemCount + ' 個品項' + (st.phone ? '・📞 ' + esc(st.phone) : '') + '・更新於 ' + esc(st.updatedText) + '</div></div>' +
+        '<button class="btn primary sm" data-act="useStore" data-id="' + esc(st.storeId) + '">用這家發布</button>' +
+        '<button class="btn sm" data-act="editStore" data-id="' + esc(st.storeId) + '">編輯</button></div>';
+    });
+    h += '</div>';
+    return h;
+  }
+
+  function storeEditorHtml(e) {
+    var h = '<div class="card"><div class="row between"><h2 style="margin:0">' + (e.storeId ? '編輯店家' : '新增店家') + '</h2>' +
+      '<button class="btn sm" data-act="backStores">← 回列表</button></div>' +
+      (e.updatedText ? '<div class="muted small">上次更新：' + esc(e.updatedText) + '</div>' : '') +
+      '<div class="label">店名 *</div><input class="txt" data-sfield="name" maxlength="40" value="' + esc(e.name) + '">' +
+      '<div class="label">店家電話（選填）</div><input class="txt" data-sfield="phone" inputmode="tel" maxlength="30" value="' + esc(e.phone) + '"></div>';
+    h += '<div class="card"><h2>📷 用照片更新品項（選填）</h2>' +
+      '<label class="btn block">拍新的菜單照片<input type="file" accept="image/*" id="storePhotoInput" hidden></label>' +
+      (e.photo ? '<img class="photo" src="' + e.photo.dataUrl + '" alt="菜單照片">' : '') +
+      (e.photo ? '<button class="btn block" data-act="storeExtract"' + (S.extracting ? ' disabled' : '') + '>' +
+        (S.extracting ? '<span class="spinner inline"></span> <span id="extractProgress">' + extractProgressText() + '</span>' : '🤖 用 AI 辨識這張照片') + '</button>' : '');
+    if (e.recognized) {
+      h += '<div class="banner warn">AI 辨識到 ' + e.recognized.length + ' 個品項：' +
+        esc(e.recognized.slice(0, 5).map(function (it) { return it.name + (it.price == null ? '' : ' $' + it.price); }).join('、')) +
+        (e.recognized.length > 5 ? '…' : '') + '</div>' +
+        '<button class="btn block" data-act="applyRecognized" data-mode="replace">取代目前的品項</button>' +
+        '<button class="btn block" style="margin-top:8px" data-act="applyRecognized" data-mode="merge">合併（同名品項更新價格，新品項加在後面）</button>';
+    }
+    h += '</div>';
+    h += itemsEditorHtml_(e.items, 'store');
+    h += '<div class="card"><button class="btn primary block" data-act="saveStore">💾 儲存店家</button>' +
+      (e.storeId ? '<button class="btn block" style="margin-top:8px" data-act="useStore" data-id="' + esc(e.storeId) + '">用這家發布今日菜單</button>' +
+        '<button class="btn danger block" style="margin-top:8px" data-act="deleteStore">🗑 刪除這個店家</button>' : '') + '</div>';
+    return h;
+  }
+
+  function useStore(storeId) {
+    var st = S.stores.filter(function (x) { return x.storeId === storeId; })[0];
+    if (!st) return toast('找不到這個店家');
+    var d = S.draft;
+    if ((d.items.length || cleanText_(d.store)) && !confirm('發布頁目前有還沒發布的內容，要用「' + st.name + '」取代嗎？')) return;
+    d.store = st.name; d.phone = st.phone; d.items = toDraftItems(st.items);
+    if (!d.cutoff || parseCutoff_(d.cutoff) <= Date.now()) d.cutoff = defaultCutoff();
+    saveAdminDraft();
+    S.published = null; S.storeEdit = null; S.adminView = 'publish';
+    render(); window.scrollTo(0, 0);
+    toast('已帶入「' + st.name + '」，設定截止時間後按發布');
+  }
+
+  function storeExtract() {
+    var e = S.storeEdit;
+    if (!e || !e.photo || S.extracting) return;
+    S.extracting = true; startExtractProgress(); render();
+    api('extractMenu', { imageBase64: e.photo.base64, mimeType: 'image/jpeg' }).then(function (r) {
+      stopExtractProgress();
+      var res = r.result || {};
+      e.recognized = toDraftItems(res.items);
+      if (!e.name && res.store) e.name = res.store;
+      if (!e.phone && res.phone) e.phone = res.phone;
+      saveStoreEdit(); render();
+    }).catch(function (err) { stopExtractProgress(); render(); toast(err.message, 5000); });
+  }
+
+  function applyRecognized(mode) {
+    var e = S.storeEdit;
+    if (!e || !e.recognized) return;
+    if (mode === 'merge') {
+      var merged = e.items.slice();
+      e.recognized.forEach(function (n) {
+        var idx = -1;
+        merged.forEach(function (o, i) { if (cleanText_(o.name).toLowerCase() === cleanText_(n.name).toLowerCase()) idx = i; });
+        if (idx >= 0) merged[idx] = { name: n.name, price: n.price, category: n.category || merged[idx].category, optionsText: n.optionsText };
+        else merged.push(n);
+      });
+      e.items = merged;
+    } else {
+      if (e.items.length && !confirm('用辨識結果取代目前的 ' + e.items.length + ' 個品項？')) return;
+      e.items = e.recognized.slice();
+    }
+    e.recognized = null; e.dirty = true; saveStoreEdit(); render();
+  }
+
+  function saveStore() {
+    var e = S.storeEdit;
+    var items = itemsFromDraft_(e.items);
+    if (!cleanText_(e.name)) return toast('請填店名');
+    if (!items.length) return toast('請至少輸入一個品項');
+    api('saveStore', { storeId: e.storeId || undefined, name: e.name, phone: e.phone, items: items }).then(function (r) {
+      S.storeEdit = null; saveStoreEdit();
+      toast(r.created ? '已新增常用店家「' + r.store.name + '」' : '已更新「' + r.store.name + '」');
+      loadStores();
+    }).catch(function (err) { toast(err.message, 4000); });
+  }
+
+  function deleteStore() {
+    var e = S.storeEdit;
+    if (!e || !e.storeId) return;
+    if (!confirm('確定刪除常用店家「' + e.name + '」？\n（已經發布過的菜單和訂單不受影響）')) return;
+    api('deleteStore', { storeId: e.storeId }).then(function () {
+      S.storeEdit = null; saveStoreEdit(); toast('已刪除'); loadStores();
+    }).catch(function (err) { toast(err.message, 4000); });
+  }
+
+  function savePublishedStore(mode) {
+    var ps = S.publishedStore;
+    if (!ps) return;
+    var same = findStoreByName_(ps.store);
+    api('saveStore', { storeId: same ? same.storeId : undefined, name: ps.store, phone: ps.phone, items: ps.items, mode: mode, keepPhoneIfEmpty: true })
+      .then(function (r) {
+        S.savedStoreMsg = r.created ? '已存成常用店家 ⭐' : (mode === 'merge' ? '已合併到常用店家 ⭐' : '已更新常用店家 ⭐');
+        loadStores();
+      }).catch(function (err) { toast(err.message, 4000); });
+  }
+
   /* ---------------- 事件 ---------------- */
   document.addEventListener('click', function (ev) {
     var el = ev.target.closest('[data-act]');
@@ -584,7 +807,9 @@
         var cur = cleanText_(inp.value);
         if ((cur.split(/[、,， ]/)).indexOf(el.dataset.v) < 0) inp.value = cur ? cur + '、' + el.dataset.v : el.dataset.v;
         break;
-      case 'addLine': addLine(); break;
+      case 'addLine':
+        if (pick.it.options && pick.it.options.length && !pick.option && !hasStandardOption_(pick.it)) { toast('請選一個規格'); break; }
+        addLine(); break;
       case 'closeSheet': closeSheet(); break;
       case 'cart': openCart(); break;
       case 'lq':
@@ -602,11 +827,22 @@
         if (S.adminView === 'summary') loadSummary(); else render();
         break;
       case 'extract': extract(); break;
-      case 'addItem': S.draft.items.push({ name: '', price: '', category: '', optionsText: '' }); saveAdminDraft(); render(); break;
-      case 'delItem': S.draft.items.splice(Number(el.dataset.i), 1); saveAdminDraft(); render(); break;
-      case 'clearItems': if (confirm('清空全部品項？')) { S.draft.items = []; saveAdminDraft(); render(); } break;
+      case 'addItem': { var tg = editTarget_(el.dataset.scope); tg.items.push({ name: '', price: '', category: '', optionsText: '' }); tg.dirty = true; saveEditTarget_(el.dataset.scope); render(); break; }
+      case 'delItem': { var tg2 = editTarget_(el.dataset.scope); tg2.items.splice(Number(el.dataset.i), 1); tg2.dirty = true; saveEditTarget_(el.dataset.scope); render(); break; }
+      case 'clearItems': if (confirm('清空全部品項？')) { var tg3 = editTarget_(el.dataset.scope); tg3.items = []; tg3.dirty = true; saveEditTarget_(el.dataset.scope); render(); } break;
       case 'publish': publish(); break;
-      case 'newDraft': S.published = null; S.publishedPush = null; render(); break;
+      case 'newDraft': S.published = null; S.publishedPush = null; S.publishedStore = null; render(); break;
+      case 'useStore': useStore(el.dataset.id); break;
+      case 'newStore': openStoreEditor(null); break;
+      case 'editStore': openStoreEditor(el.dataset.id); break;
+      case 'backStores':
+        if (S.storeEdit && S.storeEdit.dirty && !confirm('還沒儲存，要離開嗎？')) break;
+        S.storeEdit = null; saveStoreEdit(); render(); break;
+      case 'storeExtract': storeExtract(); break;
+      case 'applyRecognized': applyRecognized(el.dataset.mode); break;
+      case 'saveStore': saveStore(); break;
+      case 'deleteStore': deleteStore(); break;
+      case 'savePublishedStore': savePublishedStore(el.dataset.mode); break;
       case 'share': share(); break;
       case 'copyLink': copyText(liffUrl()); break;
       case 'copyCall': copyText(S.sum.callText); break;
@@ -619,11 +855,14 @@
 
   document.addEventListener('input', function (ev) {
     var t = ev.target;
-    if (t.dataset.edit) {
-      var it = S.draft.items[Number(t.dataset.i)];
+    if (t.dataset.sfield && S.storeEdit) {
+      S.storeEdit[t.dataset.sfield] = t.value; S.storeEdit.dirty = true; saveStoreEdit();
+    } else if (t.dataset.edit) {
+      var tg = editTarget_(t.dataset.scope);
+      var it = tg.items[Number(t.dataset.i)];
       if (t.dataset.edit === 'price') it.price = t.value.trim() === '' ? '' : toPrice_(t.value);
       else it[t.dataset.edit] = t.value;
-      saveAdminDraft();
+      tg.dirty = true; saveEditTarget_(t.dataset.scope);
     } else if (t.dataset.field) {
       S.draft[t.dataset.field] = t.value; saveAdminDraft();
     }
@@ -631,7 +870,10 @@
 
   document.addEventListener('change', function (ev) {
     var t = ev.target;
-    if (t.id === 'photoInput' && t.files && t.files[0]) {
+    if (t.id === 'storePhotoInput' && t.files && t.files[0] && S.storeEdit) {
+      resizeImage(t.files[0], 1600).then(function (p) { S.storeEdit.photo = p; S.storeEdit.recognized = null; render(); storeExtract(); })
+        .catch(function (e) { toast(e.message, 4000); });
+    } else if (t.id === 'photoInput' && t.files && t.files[0]) {
       resizeImage(t.files[0], 1600).then(function (p) { S.photo = p; render(); extract(); })
         .catch(function (e) { toast(e.message, 4000); });
     } else if (t.id === 'sumMenu') {

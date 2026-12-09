@@ -99,3 +99,9 @@ pre.calltext{white-space:pre-wrap;background:#f6f7f9;border-radius:10px;padding:
 .empty{text-align:center;padding:40px 10px;color:var(--sub)}
 .empty .big{font-size:46px}
 .mockflag{position:fixed;right:8px;bottom:84px;z-index:40;background:#7c3aed;color:#fff;font-size:11px;padding:2px 8px;border-radius:8px;opacity:.85}
+.storechips{display:flex;flex-wrap:wrap;gap:8px}
+.store-row{display:flex;align-items:center;gap:8px;padding:10px 0;border-bottom:1px solid var(--line)}
+.store-row:last-of-type{border-bottom:0}
+.store-row .info{flex:1;min-width:0}
+.store-row .nm{font-weight:700}
+.seg button{font-size:15px;padding:8px 4px}
