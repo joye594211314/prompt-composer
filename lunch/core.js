@@ -1,0 +1,270 @@
+/**
+ * Core.gs — 純邏輯（不依賴 Google 服務）
+ * 這個檔案同時用在：Apps Script 後端、LIFF 網頁（liff/core.js 是同一份複本）、Node 測試。
+ * 修改後請執行 `node tools/sync-core.js` 讓 liff/core.js 保持一致。
+ */
+
+var LUNCH_TZ_OFFSET_MIN = 480; // 台灣 UTC+8，沒有日光節約時間
+
+function cleanText_(s, max) {
+  s = (s === null || s === undefined) ? '' : String(s);
+  s = s.replace(/\s+/g, ' ').trim();
+  return max ? s.slice(0, max) : s;
+}
+
+/** 把 "$120"、"120元"、120 轉成整數；無法判斷回傳 null */
+function toPrice_(v) {
+  if (v === null || v === undefined) return null;
+  if (typeof v === 'number') return isFinite(v) ? Math.round(v) : null;
+  var digits = String(v).replace(/[０-９]/g, function (c) {
+    return String.fromCharCode(c.charCodeAt(0) - 0xFEE0);
+  }).replace(/[^\d.\-]/g, '');
+  if (!/\d/.test(digits)) return null;
+  var n = Number(digits);
+  return isFinite(n) ? Math.round(n) : null;
+}
+
+/** "大+10, 小、加蛋+15" → [{name:'大',add:10},{name:'小',add:0},{name:'加蛋',add:15}] */
+function parseOptionsText_(text) {
+  var out = [];
+  String(text || '').split(/[,，、;；\/\n]+/).forEach(function (part) {
+    part = cleanText_(part);
+    if (!part) return;
+    var m = part.match(/^(.*?)\s*([+＋\-－])\s*\$?\s*([0-9０-９]+)\s*元?$/);
+    if (m && cleanText_(m[1])) {
+      var add = toPrice_(m[3]) || 0;
+      if (m[2] === '-' || m[2] === '－') add = -add;
+      out.push({ name: cleanText_(m[1], 30), add: add });
+    } else {
+      out.push({ name: cleanText_(part, 30), add: 0 });
+    }
+  });
+  return out;
+}
+
+function optionsToText_(opts) {
+  return (opts || []).map(function (o) {
+    if (!o.add) return o.name;
+    return o.name + (o.add > 0 ? '+' : '') + o.add;
+  }).join(', ');
+}
+
+/** 整理菜單品項，重新編號 id（i1, i2, ...）。發布後菜單就不再修改，所以 id 穩定。 */
+function normalizeItems_(items) {
+  var out = [];
+  (Array.isArray(items) ? items : []).forEach(function (it) {
+    if (!it) return;
+    var name = cleanText_(it.name, 60);
+    if (!name) return;
+    var options = [];
+    if (Array.isArray(it.options)) {
+      it.options.forEach(function (o) {
+        var oname = cleanText_(typeof o === 'string' ? o : (o && o.name), 30);
+        if (!oname) return;
+        options.push({ name: oname, add: (o && typeof o === 'object') ? (toPrice_(o.add) || 0) : 0 });
+      });
+    } else if (typeof it.options === 'string') {
+      options = parseOptionsText_(it.options);
+    }
+    // 去除重複選項名稱
+    var seen = {};
+    options = options.filter(function (o) { if (seen[o.name]) return false; seen[o.name] = 1; return true; });
+    out.push({
+      id: 'i' + (out.length + 1),
+      name: name,
+      price: toPrice_(it.price),
+      category: cleanText_(it.category, 30),
+      options: options
+    });
+  });
+  return out;
+}
+
+/**
+ * 驗證並計算某人的訂單。價格一律用菜單上的價格計算，不相信前端傳來的金額。
+ * lines: [{itemId, option, qty, note}]
+ */
+function sanitizeLines_(lines, items) {
+  if (!Array.isArray(lines)) throw new Error('訂單格式錯誤');
+  if (lines.length > 30) throw new Error('品項太多了（最多 30 行）');
+  var byId = {};
+  (items || []).forEach(function (it) { byId[it.id] = it; });
+  var out = [], merged = {}, amount = 0;
+  lines.forEach(function (l) {
+    var it = byId[l && l.itemId];
+    if (!it) throw new Error('菜單上找不到這個品項，請重新整理頁面');
+    var qty = Math.floor(Number(l.qty));
+    if (!(qty >= 1 && qty <= 50)) throw new Error('「' + it.name + '」的份數要在 1～50 之間');
+    var option = cleanText_(l.option, 30), add = 0;
+    if (option) {
+      var found = null;
+      (it.options || []).forEach(function (o) { if (o.name === option) found = o; });
+      if (!found) throw new Error('「' + it.name + '」沒有「' + option + '」這個選項');
+      add = found.add || 0;
+    }
+    var note = cleanText_(l.note, 60);
+    var unit = (it.price || 0) + add;
+    var key = it.id + '|' + option + '|' + note;
+    if (merged[key]) {
+      merged[key].qty += qty;
+      merged[key].subtotal = merged[key].qty * merged[key].unitPrice;
+    } else {
+      merged[key] = {
+        itemId: it.id, name: it.name, option: option, unitPrice: unit,
+        qty: qty, note: note, subtotal: unit * qty, priceUnknown: it.price === null
+      };
+      out.push(merged[key]);
+    }
+  });
+  out.forEach(function (l) {
+    if (l.qty > 50) throw new Error('「' + l.name + '」的份數太多了');
+    amount += l.subtotal;
+  });
+  return { lines: out, amount: amount };
+}
+
+function lineLabel_(l) {
+  return l.name + (l.option ? '（' + l.option + '）' : '');
+}
+
+/**
+ * 統計：每個品項的份數（相同備註合併）、每個人的明細與金額、總金額。
+ * orders: [{userId, name, lines, amount, paid, updatedAt}]
+ */
+function computeSummary_(menuItems, orders) {
+  var idx = {};
+  (menuItems || []).forEach(function (it, i) { idx[it.id] = i; });
+  var groups = {}, list = [], people = [];
+  var grand = 0, qtyAll = 0, paidTotal = 0, unknown = false;
+  (orders || []).slice().sort(function (a, b) { return (a.updatedAt || 0) - (b.updatedAt || 0); })
+    .forEach(function (o) {
+      var amt = 0;
+      (o.lines || []).forEach(function (l) {
+        var key = l.itemId + '|' + (l.option || '');
+        var g = groups[key];
+        if (!g) {
+          g = groups[key] = {
+            itemId: l.itemId, name: l.name, option: l.option || '', label: lineLabel_(l),
+            unitPrice: l.unitPrice, qty: 0, subtotal: 0, notes: [],
+            _n: {}, _order: idx.hasOwnProperty(l.itemId) ? idx[l.itemId] : 9999
+          };
+          list.push(g);
+        }
+        g.qty += l.qty;
+        g.subtotal += l.subtotal;
+        var nk = cleanText_(l.note);
+        var ng = g._n[nk];
+        if (!ng) { ng = g._n[nk] = { note: nk, qty: 0, people: [] }; g.notes.push(ng); }
+        ng.qty += l.qty;
+        if (ng.people.indexOf(o.name) < 0) ng.people.push(o.name);
+        amt += l.subtotal;
+        qtyAll += l.qty;
+        if (l.priceUnknown) unknown = true;
+      });
+      people.push({ userId: o.userId, name: o.name, lines: o.lines || [], amount: amt, paid: !!o.paid, updatedAt: o.updatedAt || 0 });
+      grand += amt;
+      if (o.paid) paidTotal += amt;
+    });
+  list.sort(function (a, b) {
+    if (a._order !== b._order) return a._order - b._order;
+    return a.option < b.option ? -1 : (a.option > b.option ? 1 : 0);
+  });
+  list.forEach(function (g) {
+    delete g._n; delete g._order;
+    g.notes.sort(function (a, b) {
+      if (a.note === '') return -1;
+      if (b.note === '') return 1;
+      return b.qty - a.qty;
+    });
+    var plain = g.notes.filter(function (n) { return n.note === ''; })[0];
+    g.plainQty = plain ? plain.qty : 0;
+  });
+  return {
+    items: list, people: people, grandTotal: grand, totalQty: qtyAll,
+    personCount: people.length, paidTotal: paidTotal, unpaidTotal: grand - paidTotal,
+    paidCount: people.filter(function (p) { return p.paid; }).length,
+    hasUnknownPrice: unknown
+  };
+}
+
+/** 打電話／傳給店家用的文字 */
+function buildCallText_(menu, summary) {
+  var lines = [];
+  lines.push('【' + (menu.store || '訂餐') + '】' + formatDate_(menu.cutoff || Date.now()) + ' 訂餐');
+  if (!summary.items.length) {
+    lines.push('（目前沒有人點餐）');
+    return lines.join('\n');
+  }
+  summary.items.forEach(function (g) {
+    var s = '・' + g.label + ' ×' + g.qty;
+    var noted = g.notes.filter(function (n) { return n.note; });
+    if (noted.length) {
+      s += '（' + noted.map(function (n) { return n.note + ' ×' + n.qty; }).join('、') + '）';
+    }
+    lines.push(s);
+  });
+  lines.push('共 ' + summary.totalQty + ' 份，總金額 $' + summary.grandTotal);
+  if (summary.hasUnknownPrice) lines.push('（有品項沒有標價，金額僅供參考）');
+  return lines.join('\n');
+}
+
+/** 管理員在群組輸入「統計」時回覆的文字 */
+function buildStatsText_(menu, summary, isOpen) {
+  var t = buildCallText_(menu, summary);
+  t += '\n\n📋 每人明細（' + summary.personCount + ' 人，已付 ' + summary.paidCount + ' 人）';
+  summary.people.forEach(function (p) {
+    t += '\n' + (p.paid ? '✅ ' : '⬜ ') + p.name + ' $' + p.amount + '：' +
+      p.lines.map(function (l) { return lineLabel_(l) + '×' + l.qty + (l.note ? '(' + l.note + ')' : ''); }).join('、');
+  });
+  t += '\n\n狀態：' + (isOpen ? '開放點餐中，' + formatTime_(menu.cutoff) + ' 截止' : '已截止');
+  if (t.length > 4900) t = t.slice(0, 4900) + '\n…（太長了，請到管理頁查看）';
+  return t;
+}
+
+/** "2026-12-09T10:30" 或 "2026-12-09 10:30"（台灣時間）→ 毫秒時間戳 */
+function parseCutoff_(s) {
+  var m = String(s || '').match(/^(\d{4})-(\d{1,2})-(\d{1,2})[T ](\d{1,2}):(\d{2})/);
+  if (!m) throw new Error('截止時間格式錯誤');
+  return Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]) - LUNCH_TZ_OFFSET_MIN * 60000;
+}
+
+function twParts_(ms) {
+  var d = new Date(Number(ms) + LUNCH_TZ_OFFSET_MIN * 60000);
+  return { y: d.getUTCFullYear(), mo: d.getUTCMonth() + 1, d: d.getUTCDate(), h: d.getUTCHours(), mi: d.getUTCMinutes(), wd: d.getUTCDay() };
+}
+function pad2_(n) { return (n < 10 ? '0' : '') + n; }
+function formatTime_(ms) { var p = twParts_(ms); return p.mo + '/' + p.d + ' ' + pad2_(p.h) + ':' + pad2_(p.mi); }
+function formatDate_(ms) { var p = twParts_(ms); return p.mo + '/' + p.d + '（' + '日一二三四五六'.charAt(p.wd) + '）'; }
+/** 給 <input type="datetime-local"> 用的字串 */
+function toLocalInput_(ms) { var p = twParts_(ms); return p.y + '-' + pad2_(p.mo) + '-' + pad2_(p.d) + 'T' + pad2_(p.h) + ':' + pad2_(p.mi); }
+
+function menuIsOpen_(menu, now) {
+  return !!menu && menu.status === 'open' && (now || Date.now()) < Number(menu.cutoff);
+}
+
+/** 解析 Gemini 回傳的 JSON 文字 */
+function parseGeminiJson_(text) {
+  var t = String(text || '').trim().replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '').trim();
+  var data;
+  try { data = JSON.parse(t); } catch (e) {
+    var a = t.indexOf('{'), b = t.lastIndexOf('}');
+    if (a < 0 || b <= a) throw new Error('AI 回傳的格式看不懂，請再試一次');
+    data = JSON.parse(t.slice(a, b + 1));
+  }
+  if (Array.isArray(data)) data = { items: data };
+  return {
+    store: cleanText_(data.store, 40),
+    phone: cleanText_(data.phone, 30),
+    items: normalizeItems_(data.items)
+  };
+}
+
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = {
+    cleanText_: cleanText_, toPrice_: toPrice_, parseOptionsText_: parseOptionsText_, optionsToText_: optionsToText_,
+    normalizeItems_: normalizeItems_, sanitizeLines_: sanitizeLines_, computeSummary_: computeSummary_,
+    buildCallText_: buildCallText_, buildStatsText_: buildStatsText_, parseCutoff_: parseCutoff_,
+    formatTime_: formatTime_, formatDate_: formatDate_, toLocalInput_: toLocalInput_, menuIsOpen_: menuIsOpen_,
+    parseGeminiJson_: parseGeminiJson_, lineLabel_: lineLabel_
+  };
+}

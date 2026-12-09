@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="zh-Hant-TW">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#06C755">
+<title>午餐點餐</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">🍱 午餐點餐</div>
+  <div class="me" id="me"></div>
+</header>
+<nav class="tabs hidden" id="tabs">
+  <button data-act="tab" data-tab="order" class="active">點餐</button>
+  <button data-act="tab" data-tab="admin">管理</button>
+</nav>
+<main id="app"><div class="loading"><div class="spinner"></div>載入中…</div></main>
+<div id="sheet" class="sheet-wrap hidden"></div>
+<div id="toast" class="toast hidden"></div>
+<script src="config.js"></script>
+<script src="core.js"></script>
+<script src="mock.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
