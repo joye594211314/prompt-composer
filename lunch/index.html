@@ -2,37 +2,22 @@
 <html lang="zh-Hant-TW">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#06C755">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
-<meta http-equiv="Pragma" content="no-cache">
-<meta http-equiv="Expires" content="0">
-<title>午餐點餐</title>
-<link rel="preconnect" href="https://static.line-scdn.net">
-<link rel="preconnect" href="https://script.google.com">
-<link rel="preconnect" href="https://script.googleusercontent.com" crossorigin>
-<link rel="preload" href="https://static.line-scdn.net/liff/edge/2/sdk.js" as="script">
-<link rel="stylesheet" href="style.css?v=20261209-2159">
+<title>點餐頁已搬到新網址</title>
+<script>
+  // 舊網址 → 新的獨立 repo。保留網址後面的 ?參數（例如 ?menu=…、LIFF 的 liff.state）和 #後面的內容
+  (function () {
+    var NEW = 'https://joye594211314.github.io/lunch-order/';
+    location.replace(NEW + location.search + location.hash);
+  })();
+</script>
+<noscript><meta http-equiv="refresh" content="0; url=https://joye594211314.github.io/lunch-order/"></noscript>
 </head>
-<body>
-<header class="topbar">
-  <div class="brand">🍱 午餐點餐</div>
-  <div class="me" id="me"></div>
-</header>
-<nav class="tabs hidden" id="tabs">
-  <button data-act="tab" data-tab="order" class="active">點餐</button>
-  <button data-act="tab" data-tab="admin">管理</button>
-</nav>
-<main id="app"><div class="loading"><div class="spinner"></div>載入中…</div></main>
-<div id="sheet" class="sheet-wrap hidden"></div>
-<!-- 照片選擇欄位放在不會被重新繪製的地方：iPhone 開相機期間如果 #app 被重畫，欄位被換掉就收不到照片 -->
-<input type="file" accept="image/*" id="photoInput" class="filepersist" tabindex="-1">
-<input type="file" accept="image/*" id="storePhotoInput" class="filepersist" tabindex="-1">
-<input type="file" accept="image/*" id="payImageInput" class="filepersist" tabindex="-1">
-<div id="toast" class="toast hidden"></div>
-<script src="config.js?v=20261209-2159"></script>
-<script src="core.js?v=20261209-2159"></script>
-<script src="mock.js?v=20261209-2159"></script>
-<script src="app.js?v=20261209-2159"></script>
+<body style="font-family:sans-serif;padding:24px;line-height:1.6">
+  <p>🍱 點餐頁已經搬到新的網址：</p>
+  <p><a id="lnk" href="https://joye594211314.github.io/lunch-order/">https://joye594211314.github.io/lunch-order/</a></p>
+  <p>沒有自動跳轉的話，請點上面的連結。</p>
+  <script>document.getElementById('lnk').href = 'https://joye594211314.github.io/lunch-order/' + location.search + location.hash;</script>
 </body>
 </html>
